@@ -3770,6 +3770,8 @@ class MainActivity : ComponentActivity() {
     private var activeChunkStartedAtMs = 0L
     private var activeSpeechChunks: List<TtsSpeechChunk> = emptyList()
     private var activeSpeechChunkPos = 0
+    private var needsBgListenRestartAfterChunk = false
+    private val mutedStreams = LinkedHashSet<Int>()
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -3938,9 +3940,22 @@ class MainActivity : ComponentActivity() {
         checkRemoteUpdateInBackground(force = false)
     }
 
+    override fun onPause() {
+        if (voiceState.isOpen && voiceState.stage != "calling") {
+            clearVoiceTimers()
+            stopTtsPlaybackOnly()
+            destroySpeechRecognizer()
+            voiceSessionId++
+            voiceState = voiceState.copy(stage = "idle", bgListeningActive = false)
+        }
+        restoreAllMutedStreams()
+        super.onPause()
+    }
+
     override fun onDestroy() {
         clearVoiceTimers()
         destroySpeechRecognizer()
+        restoreAllMutedStreams()
         try { updateExecutor.shutdownNow() } catch (_: Exception) {}
         tts?.stop()
         tts?.shutdown()
@@ -3951,6 +3966,66 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleDialIntent(intent)
+    }
+
+    private fun muteBeepStreams(includeMusic: Boolean) {
+        val am = getSystemService(AudioManager::class.java) ?: return
+        val targets = if (includeMusic) {
+            intArrayOf(
+                AudioManager.STREAM_NOTIFICATION,
+                AudioManager.STREAM_SYSTEM,
+                AudioManager.STREAM_MUSIC
+            )
+        } else {
+            intArrayOf(
+                AudioManager.STREAM_NOTIFICATION,
+                AudioManager.STREAM_SYSTEM
+            )
+        }
+        for (stream in targets) {
+            if (stream !in mutedStreams) {
+                try {
+                    if (!am.isStreamMute(stream)) {
+                        am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                        mutedStreams.add(stream)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun unmuteMusicStreamForTts() {
+        val am = getSystemService(AudioManager::class.java) ?: return
+        if (AudioManager.STREAM_MUSIC in mutedStreams) {
+            try {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+            } catch (_: Exception) {
+            }
+            mutedStreams.remove(AudioManager.STREAM_MUSIC)
+        }
+    }
+
+    private fun restoreAllMutedStreams() {
+        if (mutedStreams.isEmpty()) return
+        val am = getSystemService(AudioManager::class.java)
+        val snapshot = mutedStreams.toList()
+        mutedStreams.clear()
+        if (am == null) return
+        for (stream in snapshot) {
+            try {
+                am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun scheduleRestoreMutedStreamsIfIdle() {
+        mainHandler.postDelayed({
+            if (!voiceState.isOpen || voiceState.stage == "idle") {
+                restoreAllMutedStreams()
+            }
+        }, 260L)
     }
 
     private fun clearVoiceTimers() {
@@ -3968,6 +4043,7 @@ class MainActivity : ComponentActivity() {
         activeSpokenIndex = -1
         activeSpeechChunks = emptyList()
         activeSpeechChunkPos = 0
+        needsBgListenRestartAfterChunk = false
         try { tts?.stop() } catch (_: Exception) {}
         if (voiceState.speakingIndex != -1) {
             voiceState = voiceState.copy(speakingIndex = -1)
@@ -3978,6 +4054,9 @@ class MainActivity : ComponentActivity() {
         val sr = speechRecognizer
         speechRecognizer = null
         if (sr != null) {
+            if (!isTtsSpeakingNow) {
+                muteBeepStreams(includeMusic = true)
+            }
             try { sr.cancel() } catch (_: Exception) {}
             try { sr.destroy() } catch (_: Exception) {}
         }
@@ -4033,6 +4112,7 @@ class MainActivity : ComponentActivity() {
         when {
             utteranceId.startsWith("DO_CALL_") -> {
                 isTtsSpeakingNow = false
+                restoreAllMutedStreams()
                 val numberToCall = pendingCallNumber
                 pendingCallNumber = null
                 voiceState = VoiceUiState(isOpen = false)
@@ -4042,20 +4122,27 @@ class MainActivity : ComponentActivity() {
             }
             utteranceId.startsWith("CLOSE_AFTER_") -> {
                 isTtsSpeakingNow = false
+                restoreAllMutedStreams()
                 voiceState = VoiceUiState(isOpen = false)
             }
             utteranceId.startsWith("CHUNK_") -> {
                 val expectedSession = voiceSessionId
                 activeSpeechChunkPos++
                 if (activeSpeechChunkPos < activeSpeechChunks.size) {
+                    val needRestart = needsBgListenRestartAfterChunk && canUseHeadlessRecognizer()
+                    if (needRestart) {
+                        needsBgListenRestartAfterChunk = false
+                        startHeadlessListening(forConfirmation = true, expectedSession = expectedSession)
+                    }
                     mainHandler.postDelayed({
                         if (!isFinishing && voiceSessionId == expectedSession && voiceState.isOpen) {
                             playNextSpeechChunk(expectedSession)
                         }
-                    }, 160L)
+                    }, if (needRestart) 420L else 160L)
                 } else {
                     isTtsSpeakingNow = false
                     activeSpokenIndex = -1
+                    needsBgListenRestartAfterChunk = false
                     val pending = voiceState.pendingResult
                     if (pending != null && pending !is VoiceResult.NoMatch) {
                         voiceState = voiceState.copy(
@@ -4063,10 +4150,13 @@ class MainActivity : ComponentActivity() {
                             speakingIndex = -1
                         )
                         if (canUseHeadlessRecognizer()) {
+                            // Keep beep streams muted while waiting silently for user reply
+                            muteBeepStreams(includeMusic = true)
                             if (speechRecognizer == null) {
                                 startHeadlessListening(forConfirmation = true, expectedSession = expectedSession)
                             }
                         } else {
+                            restoreAllMutedStreams()
                             mainHandler.postDelayed({
                                 if (!isFinishing && voiceSessionId == expectedSession && voiceState.isOpen && voiceState.pendingResult != null) {
                                     launchFallbackSpeechPopup(forConfirmation = true)
@@ -4075,11 +4165,13 @@ class MainActivity : ComponentActivity() {
                         }
                     } else {
                         voiceState = voiceState.copy(stage = "idle", speakingIndex = -1)
+                        scheduleRestoreMutedStreamsIfIdle()
                     }
                 }
             }
             utteranceId.startsWith("INFO_ONLY_") -> {
                 isTtsSpeakingNow = false
+                restoreAllMutedStreams()
                 voiceState = voiceState.copy(stage = "idle")
             }
         }
@@ -4092,6 +4184,7 @@ class MainActivity : ComponentActivity() {
 
         mainHandler.postDelayed({
             if (isFinishing || activeUtteranceId != utteranceId) return@postDelayed
+            unmuteMusicStreamForTts()
             val engine = tts
             if (ttsReady && engine != null) {
                 val params = Bundle().apply {
@@ -4125,6 +4218,7 @@ class MainActivity : ComponentActivity() {
         activeSpeechChunks = emptyList()
         activeSpeechChunkPos = 0
         activeSpokenIndex = -1
+        needsBgListenRestartAfterChunk = false
         voiceState = voiceState.copy(
             isOpen = true,
             stage = if (isCallingAnnouncement) "calling" else "speaking",
@@ -4133,7 +4227,7 @@ class MainActivity : ComponentActivity() {
             bgListeningActive = false,
             callingMessage = if (isCallingAnnouncement) text else null
         )
-        speakSingleTts(text, prefix, isCallingAnnouncement, if (isCallingAnnouncement) 200L else 320L)
+        speakSingleTts(text, prefix, isCallingAnnouncement, if (isCallingAnnouncement) 240L else 320L)
     }
 
     private fun playNextSpeechChunk(expectedSession: Int) {
@@ -4142,7 +4236,7 @@ class MainActivity : ComponentActivity() {
         activeSpokenIndex = chunk.contactIndex
         activeChunkStartedAtMs = System.currentTimeMillis()
         voiceState = voiceState.copy(speakingIndex = chunk.contactIndex)
-        speakSingleTts(chunk.text, "CHUNK", isCallingAnnouncement = false, settleDelayMs = 120L)
+        speakSingleTts(chunk.text, "CHUNK", isCallingAnnouncement = false, settleDelayMs = 80L)
     }
 
     private fun speakChunksWithBackgroundListening(
@@ -4156,6 +4250,7 @@ class MainActivity : ComponentActivity() {
         bgRestartCount = 0
         activeSpeechChunks = chunks
         activeSpeechChunkPos = 0
+        needsBgListenRestartAfterChunk = false
         isTtsSpeakingNow = true
 
         val liveBgAvailable = canUseHeadlessRecognizer()
@@ -4168,11 +4263,17 @@ class MainActivity : ComponentActivity() {
             bgListeningActive = liveBgAvailable
         )
 
-        // Turn ON background listening immediately so user can speak mid-speech ("bolte bolte") or after
+        // Turn ON background listening while beep streams are muted, then start speaking after chime window
         if (liveBgAvailable) {
             startHeadlessListening(forConfirmation = true, expectedSession = mySession)
+            mainHandler.postDelayed({
+                if (!isFinishing && voiceSessionId == mySession && voiceState.isOpen) {
+                    playNextSpeechChunk(mySession)
+                }
+            }, 420L)
+        } else {
+            playNextSpeechChunk(mySession)
         }
-        playNextSpeechChunk(mySession)
     }
 
     private fun startInstantVoiceSession() {
@@ -4190,8 +4291,9 @@ class MainActivity : ComponentActivity() {
     private fun handleVoiceMicClick() {
         if (voiceState.stage == "calling") return
         if (voiceState.stage == "speaking_and_listening") {
-            // Stop reading names and stay in active listening mode
+            // Stop reading names and stay in active silent listening mode
             stopTtsPlaybackOnly()
+            muteBeepStreams(includeMusic = true)
             voiceState = voiceState.copy(stage = "listening_confirm")
             if (speechRecognizer == null) {
                 bgRestartCount = 0
@@ -4205,6 +4307,7 @@ class MainActivity : ComponentActivity() {
             destroySpeechRecognizer()
             voiceSessionId++
             voiceState = voiceState.copy(stage = "idle", bgListeningActive = false)
+            scheduleRestoreMutedStreamsIfIdle()
             return
         }
         val pending = voiceState.pendingResult
@@ -4225,6 +4328,7 @@ class MainActivity : ComponentActivity() {
         bgRestartCount = 0
         pendingCallNumber = null
         voiceState = VoiceUiState(isOpen = false)
+        scheduleRestoreMutedStreamsIfIdle()
     }
 
     private fun announceAndPlaceCall(number: String, name: String?, replyText: String) {
@@ -4460,9 +4564,13 @@ class MainActivity : ComponentActivity() {
         destroySpeechRecognizer()
         isListeningForConfirmation = forConfirmation
 
+        // Silence Android SpeechRecognizer start/stop/restart toggle chime
+        muteBeepStreams(includeMusic = true)
+
         val recognizer = try {
             SpeechRecognizer.createSpeechRecognizer(this)
         } catch (_: Exception) {
+            restoreAllMutedStreams()
             launchFallbackSpeechPopup(forConfirmation = forConfirmation)
             return
         }
@@ -4482,10 +4590,14 @@ class MainActivity : ComponentActivity() {
             if (voiceSessionId == expectedSession && voiceState.isOpen) {
                 destroySpeechRecognizer()
                 if (errorCode == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                    restoreAllMutedStreams()
                     launchFallbackSpeechPopup(forConfirmation = forConfirmation)
                 } else if (forConfirmation && voiceState.pendingResult != null && voiceState.pendingResult !is VoiceResult.NoMatch) {
-                    if (isTtsSpeakingNow || bgRestartCount < 4) {
-                        if (!isTtsSpeakingNow) bgRestartCount++
+                    if (isTtsSpeakingNow) {
+                        // Avoid restarting mid-TTS-word; restart silently right after current chunk finishes
+                        needsBgListenRestartAfterChunk = true
+                    } else if (bgRestartCount < 4) {
+                        bgRestartCount++
                         mainHandler.postDelayed({
                             if (!isFinishing && voiceSessionId == expectedSession && voiceState.isOpen && voiceState.stage != "calling") {
                                 startHeadlessListening(forConfirmation = true, expectedSession = expectedSession)
@@ -4497,6 +4609,7 @@ class MainActivity : ComponentActivity() {
                             bgListeningActive = false,
                             statusNote = "Mic tap karke contact ka naam bolo."
                         )
+                        scheduleRestoreMutedStreamsIfIdle()
                     }
                 } else if (!forConfirmation) {
                     voiceState = voiceState.copy(
@@ -4504,6 +4617,7 @@ class MainActivity : ComponentActivity() {
                         bgListeningActive = false,
                         statusNote = "Kuch sunai nahi diya — Mic tap karke dobara bolo."
                     )
+                    scheduleRestoreMutedStreamsIfIdle()
                 }
             }
         }
@@ -4560,14 +4674,24 @@ class MainActivity : ComponentActivity() {
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3500L)
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                if (forConfirmation) 5500L else 1800L
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                if (forConfirmation) 4200L else 1400L
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
+                if (forConfirmation) 10000L else 3500L
+            )
         }
         try {
             recognizer.startListening(intent)
         } catch (_: Exception) {
             destroySpeechRecognizer()
+            restoreAllMutedStreams()
             launchFallbackSpeechPopup(forConfirmation = forConfirmation)
         }
     }
@@ -4576,6 +4700,7 @@ class MainActivity : ComponentActivity() {
         clearVoiceTimers()
         stopTtsPlaybackOnly()
         destroySpeechRecognizer()
+        restoreAllMutedStreams()
         isListeningForConfirmation = forConfirmation
         voiceState = voiceState.copy(
             stage = if (forConfirmation) "listening_confirm" else "listening_command",
