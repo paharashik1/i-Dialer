@@ -36,6 +36,7 @@ interface SettingsSheetProps {
   onImportContacts: (items: Array<{ name: string; number: string; label?: string }>) => number;
   onClearRecents: () => void;
   onOpenAndroidCode: () => void;
+  onSimulateIncomingCall: () => void;
 }
 
 export function SettingsSheet({
@@ -49,6 +50,7 @@ export function SettingsSheet({
   onImportContacts,
   onClearRecents,
   onOpenAndroidCode,
+  onSimulateIncomingCall,
 }: SettingsSheetProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
@@ -193,6 +195,17 @@ export function SettingsSheet({
                 ? 'Call tap karne par phone ka asli dialer/SIM call open hoga aur Recents me save hoga.'
                 : 'In-app iPhone-style call screen khulegi (desktop ya bina SIM preview ke liye).'}
             </p>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onSimulateIncomingCall();
+              }}
+              className="mt-2.5 flex w-full items-center justify-center gap-2 rounded-xl bg-white py-2.5 text-xs font-semibold text-[#0A84FF] transition-colors hover:bg-black/5 dark:bg-[#2C2C2E] dark:hover:bg-white/10"
+            >
+              <Phone className="h-3.5 w-3.5" />
+              Test Incoming Call (Say &ldquo;Accept&rdquo; / &ldquo;Reject&rdquo;)
+            </button>
           </div>
 
           {/* Appearance (Day-Night follows mobile default by default) */}

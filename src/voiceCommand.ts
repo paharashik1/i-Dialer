@@ -366,7 +366,7 @@ export function parseVoiceCommand(
   const bestScore = scored[0].score;
   const topContacts = scored
     .filter((item) => item.score <= bestScore + 0.15)
-    .slice(0, 4)
+    .slice(0, 5)
     .map((item) => item.contact);
 
   return { kind: 'matches', contacts: topContacts, spokenText: primarySpoken };
@@ -397,10 +397,13 @@ const COMMON_HINDI_TO_ENGLISH: Record<string, string> = {
   दो: 'do',
   तीन: 'teen',
   चार: 'char',
+  पांच: 'paanch',
+  पाँच: 'paanch',
   पहला: 'pehla',
   दूसरा: 'doosra',
   तीसरा: 'teesra',
   चौथा: 'chautha',
+  पांचवा: 'panchwa',
   भाई: 'bhai',
   पापा: 'papa',
   मम्मी: 'mummy',
@@ -456,8 +459,8 @@ export type VoiceConfirmOutcome =
 
 const YES_WORDS = new Set([
   'yes', 'yeah', 'yep', 'haan', 'han', 'ha', 'haa', 'ji', 'ok', 'okay',
-  'karo', 'kardo', 'call', 'lagao', 'laga', 'confirm', 'sure', 'bilkul',
-  'हाँ', 'हां', 'हा', 'जी', 'करो', 'करदो', 'लगाओ', 'कॉल',
+  'karo', 'kardo', 'call', 'lagao', 'laga', 'confirm', 'sure', 'bilkul', 'thik', 'theek',
+  'हाँ', 'हां', 'हा', 'जी', 'करो', 'करदो', 'लगाओ', 'कॉल', 'ठीक',
 ]);
 
 const NO_WORDS = new Set([
@@ -466,11 +469,56 @@ const NO_WORDS = new Set([
 ]);
 
 const CHOICE_MAP: Array<{ index: number; words: Set<string> }> = [
-  { index: 0, words: new Set(['1', 'one', 'first', '1st', 'ek', 'pehla', 'pehli', 'pehle', '१', 'एक', 'पहला', 'पहली']) },
-  { index: 1, words: new Set(['2', 'two', 'second', '2nd', 'do', 'dusra', 'doosra', 'dusri', '२', 'दो', 'दूसरा', 'दूसरी']) },
-  { index: 2, words: new Set(['3', 'three', 'third', '3rd', 'teen', 'tisra', 'teesra', 'tisri', '३', 'तीन', 'तीसरा', 'तीसरी']) },
+  { index: 0, words: new Set(['1', 'one', 'first', '1st', 'ek', 'pehla', 'pahla', 'pehli', 'pehle', '१', 'एक', 'पहला', 'पहली']) },
+  { index: 1, words: new Set(['2', 'two', 'second', '2nd', 'do', 'dusra', 'doosra', 'dusri', 'doosri', '२', 'दो', 'दूसरा', 'दूसरी']) },
+  { index: 2, words: new Set(['3', 'three', 'third', '3rd', 'teen', 'tisra', 'teesra', 'tisri', 'teesri', '३', 'तीन', 'तीसरा', 'तीसरी']) },
   { index: 3, words: new Set(['4', 'four', 'fourth', '4th', 'char', 'chaar', 'chautha', 'chauthi', '४', 'चार', 'चौथा', 'चौथी']) },
+  { index: 4, words: new Set(['5', 'five', 'fifth', '5th', 'paanch', 'panch', 'panchwa', 'panchva', '५', 'पांच', 'पाँच', 'पांचवा']) },
 ];
+
+const LAST_WORDS = new Set(['last', 'aakhiri', 'akhiri', 'aakhri', 'akhri', 'आखिरी', 'लास्ट']);
+
+function pickBestContactByName(cleanAlts: string[], candidates: Contact[]): Contact | null {
+  const queries = cleanAlts
+    .map((alt) =>
+      alt
+        .split(WORD_SPLIT_REGEX)
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0 && !FILLER_WORDS.has(t.toLowerCase()))
+        .map((w) => transliterateWordToLatin(w))
+        .filter(Boolean)
+    )
+    .filter((q) => q.length > 0);
+
+  if (queries.length === 0) return null;
+
+  const ranked = candidates
+    .map((contact) => {
+      const cTokens = contact.name
+        .split(WORD_SPLIT_REGEX)
+        .map((w) => transliterateWordToLatin(w))
+        .filter(Boolean);
+      const cFull = cTokens.join(' ');
+      let best = Number.POSITIVE_INFINITY;
+      for (const q of queries) {
+        const score = scoreQueryAgainstContact(q, cTokens, cFull);
+        if (score < best) best = score;
+      }
+      // Bonus preference when full spoken query matches the entire contact name closely
+      const queryFull = queries[0].join(' ');
+      const fullDist = normalizedLevenshtein(queryFull, cFull);
+      return { contact, score: best, fullDist };
+    })
+    .filter((item) => item.score <= 0.34)
+    .sort((a, b) => a.score - b.score || a.fullDist - b.fullDist);
+
+  if (ranked.length === 0) return null;
+  if (ranked.length === 1) return ranked[0].contact;
+  if (ranked[0].score + 0.08 < ranked[1].score || ranked[0].fullDist + 0.12 < ranked[1].fullDist) {
+    return ranked[0].contact;
+  }
+  return null;
+}
 
 export function parseVoiceConfirmation(
   alternatives: string[],
@@ -497,7 +545,10 @@ export function parseVoiceConfirmation(
   }
 
   if (pending.kind === 'number') {
-    if (allTokens.some((t) => YES_WORDS.has(t)) || latinTokens.some((t) => YES_WORDS.has(t))) {
+    if (
+      allTokens.some((t) => YES_WORDS.has(t) || CHOICE_MAP[0].words.has(t)) ||
+      latinTokens.some((t) => YES_WORDS.has(t) || CHOICE_MAP[0].words.has(t))
+    ) {
       return { kind: 'call', number: pending.number, name: null, heardEnglish };
     }
     return { kind: 'unclear', heardEnglish };
@@ -505,18 +556,21 @@ export function parseVoiceConfirmation(
 
   if (pending.kind === 'matches' && pending.contacts.length === 1) {
     const only = pending.contacts[0];
-    if (allTokens.some((t) => YES_WORDS.has(t)) || latinTokens.some((t) => YES_WORDS.has(t))) {
+    if (
+      allTokens.some((t) => YES_WORDS.has(t) || CHOICE_MAP[0].words.has(t)) ||
+      latinTokens.some((t) => YES_WORDS.has(t) || CHOICE_MAP[0].words.has(t))
+    ) {
       return { kind: 'call', number: only.number, name: only.name, heardEnglish };
     }
-    const nameMatch = parseVoiceCommand(cleanAlts, [only]);
-    if (nameMatch.kind === 'matches' && nameMatch.contacts.length === 1) {
+    const matched = pickBestContactByName(cleanAlts, [only]);
+    if (matched) {
       return { kind: 'call', number: only.number, name: only.name, heardEnglish };
     }
     return { kind: 'unclear', heardEnglish };
   }
 
   if (pending.kind === 'matches' && pending.contacts.length > 1) {
-    // 1) Check spoken choice number (1, 2, 3, 4 / ek, do, pehla, doosra)
+    // 1) Check spoken position number (1-5 / ek, do, pehla, doosra...)
     for (const entry of CHOICE_MAP) {
       if (
         entry.index < pending.contacts.length &&
@@ -527,10 +581,15 @@ export function parseVoiceConfirmation(
       }
     }
 
-    // 2) Check spoken name / surname against the candidate list
-    const narrowed = parseVoiceCommand(cleanAlts, pending.contacts);
-    if (narrowed.kind === 'matches' && narrowed.contacts.length === 1) {
-      const chosen = narrowed.contacts[0];
+    // 2) Check "last" / "aakhiri"
+    if (allTokens.some((t) => LAST_WORDS.has(t)) || latinTokens.some((t) => LAST_WORDS.has(t))) {
+      const chosen = pending.contacts[pending.contacts.length - 1];
+      return { kind: 'call', number: chosen.number, name: chosen.name, heardEnglish };
+    }
+
+    // 3) Check spoken name / surname against the candidate list
+    const chosen = pickBestContactByName(cleanAlts, pending.contacts);
+    if (chosen) {
       return { kind: 'call', number: chosen.number, name: chosen.name, heardEnglish };
     }
   }

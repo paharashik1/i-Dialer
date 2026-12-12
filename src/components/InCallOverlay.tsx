@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
+  ChevronDown,
   GitMerge,
   Grid3x3,
+  Mic,
   MicOff,
   Pause,
   Phone,
@@ -13,7 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { playDtmfTone, playRingPulse } from '../dtmfAudio';
-import type { Contact } from '../voiceCommand';
+import { transliterateWordToLatin, type Contact } from '../voiceCommand';
 
 export type ActiveCallStatus = 'dialing' | 'ringing' | 'active';
 
@@ -67,6 +69,50 @@ interface InCallOverlayProps {
 
 const IN_CALL_DIGITS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '0', '#'];
 
+const INCOMING_ACCEPT_WORDS = new Set([
+  'accept', 'accepted', 'accepts', 'except', 'answer', 'receive', 'pickup',
+  'utha', 'uthao', 'uthalo', 'एक्सेप्ट', 'उठाओ', 'उठा',
+]);
+
+const INCOMING_REJECT_WORDS = new Set([
+  'reject', 'rejected', 'rejects', 'decline', 'cancel', 'cut', 'kaat', 'kat',
+  'kaato', 'disconnect', 'drop', 'hangup', 'रिजेक्ट', 'काट', 'काटो',
+]);
+
+function parseIncomingVoiceCommand(texts: string[]): 'accept' | 'reject' | null {
+  const tokens = texts
+    .flatMap((t) => t.toLowerCase().split(/[\s,.;:!?"'()-]+/))
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const latin = tokens.map((t) => transliterateWordToLatin(t));
+
+  if (
+    tokens.some((t) => INCOMING_REJECT_WORDS.has(t)) ||
+    latin.some((t) => INCOMING_REJECT_WORDS.has(t))
+  ) {
+    return 'reject';
+  }
+  if (
+    tokens.some((t) => INCOMING_ACCEPT_WORDS.has(t)) ||
+    latin.some((t) => INCOMING_ACCEPT_WORDS.has(t))
+  ) {
+    return 'accept';
+  }
+  return null;
+}
+
+interface IncomingSpeechRecognition {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  maxAlternatives: number;
+  onresult: ((ev: { results: ArrayLike<{ length: number; [i: number]: { transcript: string } }> }) => void) | null;
+  onerror: ((ev: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
 export function InCallOverlay({
   session,
   contacts,
@@ -78,6 +124,7 @@ export function InCallOverlay({
   const [isSpeaker, setIsSpeaker] = useState(false);
   const [isOnHold, setIsOnHold] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [isMinimized, setIsMinimized] = useState(false);
 
   // Conference / 2nd call state
   const [secondaryCall, setSecondaryCall] = useState<CallLeg | null>(null);
@@ -94,11 +141,113 @@ export function InCallOverlay({
 
   const [primaryDisplay, setPrimaryDisplay] = useState(session.displayName);
   const [primaryNumber, setPrimaryNumber] = useState(session.number);
+  const [voiceAnswerEnabled, setVoiceAnswerEnabled] = useState(true);
+  const [voiceStatusLabel, setVoiceStatusLabel] = useState('Say "Accept" or "Reject"');
+  const acceptRef = useRef(onAccept);
+  const declineRef = useRef(onDecline);
+  acceptRef.current = onAccept;
+  declineRef.current = onDecline;
 
   useEffect(() => {
     setPrimaryDisplay(session.displayName);
     setPrimaryNumber(session.number);
   }, [session.displayName, session.number]);
+
+  // Hands-free incoming call voice recognition: say "Accept" or "Reject"
+  useEffect(() => {
+    if (session.status !== 'ringing' || !voiceAnswerEnabled) {
+      return;
+    }
+    const w = window as unknown as {
+      SpeechRecognition?: new () => IncomingSpeechRecognition;
+      webkitSpeechRecognition?: new () => IncomingSpeechRecognition;
+    };
+    const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+    if (!Ctor) {
+      setVoiceStatusLabel('Tap Accept or Decline');
+      return;
+    }
+
+    let cancelled = false;
+    let acted = false;
+    let restartTimer: number | null = null;
+    let rec: IncomingSpeechRecognition | null = null;
+
+    const startRec = () => {
+      if (cancelled || acted) return;
+      try {
+        rec = new Ctor();
+        rec.lang = 'en-IN';
+        rec.interimResults = true;
+        rec.continuous = true;
+        rec.maxAlternatives = 5;
+
+        rec.onresult = (event) => {
+          if (cancelled || acted) return;
+          const texts: string[] = [];
+          for (let i = 0; i < event.results.length; i++) {
+            const r = event.results[i];
+            for (let j = 0; j < r.length; j++) {
+              const tr = r[j]?.transcript?.trim();
+              if (tr) texts.push(tr);
+            }
+          }
+          const action = parseIncomingVoiceCommand(texts);
+          if (action === 'accept') {
+            acted = true;
+            setVoiceStatusLabel('Accepting…');
+            try {
+              rec?.stop();
+            } catch {
+              // Ignore
+            }
+            acceptRef.current();
+          } else if (action === 'reject') {
+            acted = true;
+            setVoiceStatusLabel('Rejecting…');
+            try {
+              rec?.stop();
+            } catch {
+              // Ignore
+            }
+            declineRef.current();
+          }
+        };
+
+        rec.onerror = (ev) => {
+          if (cancelled || acted) return;
+          if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+            setVoiceStatusLabel('Allow mic for voice Accept/Reject');
+            cancelled = true;
+            return;
+          }
+          restartTimer = window.setTimeout(startRec, 500);
+        };
+
+        rec.onend = () => {
+          if (cancelled || acted) return;
+          restartTimer = window.setTimeout(startRec, 350);
+        };
+
+        setVoiceStatusLabel('Say "Accept" or "Reject"');
+        rec.start();
+      } catch {
+        restartTimer = window.setTimeout(startRec, 700);
+      }
+    };
+
+    startRec();
+
+    return () => {
+      cancelled = true;
+      if (restartTimer) window.clearTimeout(restartTimer);
+      try {
+        rec?.stop();
+      } catch {
+        // Ignore
+      }
+    };
+  }, [session.status, voiceAnswerEnabled]);
 
   // Subtle dial / ring pulse audio while dialing or ringing
   useEffect(() => {
@@ -198,6 +347,50 @@ export function InCallOverlay({
       Math.abs(session.posterThemeIndex) % IOS_CALL_POSTER_THEMES.length
     ];
 
+  if (isMinimized) {
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => setIsMinimized(false)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') setIsMinimized(false);
+        }}
+        aria-label="Return to main call screen"
+        className="fixed top-2.5 left-1/2 z-50 flex w-[min(92vw,340px)] -translate-x-1/2 cursor-pointer items-center justify-between gap-3 rounded-full border border-white/15 bg-[#121214]/95 px-3.5 py-2 text-white shadow-[0_10px_30px_rgba(0,0,0,0.45)] backdrop-blur-xl transition-transform duration-150 hover:scale-[1.01] active:scale-[0.99]"
+      >
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#34C759] text-white shadow-[0_0_12px_rgba(52,199,89,0.55)]">
+            <Phone className="h-3.5 w-3.5 fill-current" />
+          </span>
+          <div className="min-w-0">
+            <p className="truncate text-[13px] font-semibold leading-tight text-white">
+              {isConference ? 'Conference Call' : primaryDisplay}
+            </p>
+            <p className="font-mono text-[11px] leading-tight tabular-nums text-[#34C759]">
+              {statusLine}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (session.status === 'ringing') {
+              onDecline();
+            } else {
+              handleEndCurrentLeg();
+            }
+          }}
+          aria-label="End call"
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#FF3B30] text-white transition-transform active:scale-95"
+        >
+          <Phone className="h-3.5 w-3.5 rotate-[135deg] fill-current" />
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div
       className="fixed inset-0 z-50 flex flex-col items-center justify-between px-7 py-10 text-white select-none"
@@ -207,6 +400,16 @@ export function InCallOverlay({
       role="dialog"
       aria-label="In-call screen"
     >
+      {/* Top Minimize to Origin Island */}
+      <button
+        type="button"
+        onClick={() => setIsMinimized(true)}
+        aria-label="Minimize call to Origin Island"
+        className="absolute top-4 left-4 flex h-10 w-10 items-center justify-center rounded-full bg-white/12 text-white backdrop-blur-md transition-colors hover:bg-white/20 active:scale-95"
+      >
+        <ChevronDown className="h-5 w-5" />
+      </button>
+
       {/* Caller name & status */}
       <div className="mt-5 flex w-full max-w-sm flex-col items-center text-center">
         <div className="mb-3 flex h-16 w-16 items-center justify-center rounded-full bg-white/15 text-2xl font-semibold tracking-tight text-white backdrop-blur-md">
@@ -254,29 +457,44 @@ export function InCallOverlay({
 
       {/* Incoming vs Active controls */}
       {session.status === 'ringing' ? (
-        <div className="mb-6 flex w-full max-w-xs items-center justify-between px-5">
-          <div className="flex flex-col items-center gap-2.5">
-            <button
-              type="button"
-              onClick={onDecline}
-              aria-label="Decline call"
-              className="flex h-[76px] w-[76px] items-center justify-center rounded-full bg-[#FF3B30] text-white transition-transform duration-150 hover:brightness-110 active:scale-95"
-            >
-              <Phone className="h-8 w-8 rotate-[135deg] fill-current" />
-            </button>
-            <span className="text-sm text-white/90">Decline</span>
-          </div>
+        <div className="mb-6 flex w-full max-w-xs flex-col items-center gap-6">
+          <button
+            type="button"
+            onClick={() => setVoiceAnswerEnabled((v) => !v)}
+            className="flex items-center gap-2 rounded-full bg-white/14 px-4 py-2 text-xs font-medium text-white backdrop-blur-md transition-colors hover:bg-white/22"
+          >
+            {voiceAnswerEnabled ? (
+              <Mic className="h-3.5 w-3.5 text-[#34C759]" />
+            ) : (
+              <MicOff className="h-3.5 w-3.5 text-white/60" />
+            )}
+            <span>{voiceAnswerEnabled ? voiceStatusLabel : 'Voice Accept/Reject paused'}</span>
+          </button>
 
-          <div className="flex flex-col items-center gap-2.5">
-            <button
-              type="button"
-              onClick={onAccept}
-              aria-label="Accept call"
-              className="flex h-[76px] w-[76px] items-center justify-center rounded-full bg-[#34C759] text-white transition-transform duration-150 hover:brightness-110 active:scale-95"
-            >
-              <Phone className="h-8 w-8 fill-current" />
-            </button>
-            <span className="text-sm text-white/90">Accept</span>
+          <div className="flex w-full items-center justify-between px-5">
+            <div className="flex flex-col items-center gap-2.5">
+              <button
+                type="button"
+                onClick={onDecline}
+                aria-label="Decline call"
+                className="flex h-[76px] w-[76px] items-center justify-center rounded-full bg-[#FF3B30] text-white transition-transform duration-150 hover:brightness-110 active:scale-95"
+              >
+                <Phone className="h-8 w-8 rotate-[135deg] fill-current" />
+              </button>
+              <span className="text-sm text-white/90">Decline</span>
+            </div>
+
+            <div className="flex flex-col items-center gap-2.5">
+              <button
+                type="button"
+                onClick={onAccept}
+                aria-label="Accept call"
+                className="flex h-[76px] w-[76px] items-center justify-center rounded-full bg-[#34C759] text-white transition-transform duration-150 hover:brightness-110 active:scale-95"
+              >
+                <Phone className="h-8 w-8 fill-current" />
+              </button>
+              <span className="text-sm text-white/90">Accept</span>
+            </div>
           </div>
         </div>
       ) : showKeypad ? (

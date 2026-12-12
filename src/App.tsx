@@ -25,7 +25,7 @@ import {
   type CallBehavior,
   type ThemeMode,
 } from './components/SettingsSheet';
-import { VoiceTab } from './components/VoiceTab';
+import { VoiceOverlay, unlockVoiceSpeech } from './components/VoiceTab';
 import { playDtmfTone } from './dtmfAudio';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import {
@@ -35,7 +35,7 @@ import {
 } from './phoneActions';
 import type { Contact, RecentCall } from './voiceCommand';
 
-type TabKey = 'recents' | 'contacts' | 'keypad' | 'voice';
+type TabKey = 'recents' | 'contacts' | 'keypad';
 
 // Clean v3 keys so old sample/demo contacts are never shown
 const CONTACTS_STORAGE_KEY = 'idialer_contacts_v3';
@@ -102,7 +102,6 @@ export default function App() {
 
   const [mobileTab, setMobileTab] = useState<TabKey>('keypad');
   const [desktopListTab, setDesktopListTab] = useState<'recents' | 'contacts'>('contacts');
-  const [desktopRightTab, setDesktopRightTab] = useState<'keypad' | 'voice'>('keypad');
   const [dialNumber, setDialNumber] = useState('');
   const [prefillNewNumber, setPrefillNewNumber] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -110,6 +109,8 @@ export default function App() {
   const [selectedContact, setSelectedContact] = useState<Contact | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showCodeModal, setShowCodeModal] = useState(false);
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceListenToken, setVoiceListenToken] = useState(0);
   const [callSession, setCallSession] = useState<ActiveCallSession | null>(null);
 
   const dialingTimerRef = useRef<number | null>(null);
@@ -192,8 +193,7 @@ export default function App() {
         tag === 'TEXTAREA' ||
         settingsOpen ||
         selectedContact ||
-        mobileTab === 'voice' ||
-        desktopRightTab === 'voice'
+        voiceOpen
       ) {
         return;
       }
@@ -209,7 +209,7 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dialNumber, settingsOpen, selectedContact, mobileTab, desktopRightTab, callBehavior, contacts]);
+  }, [dialNumber, settingsOpen, selectedContact, voiceOpen, callBehavior, contacts]);
 
   useEffect(() => {
     return () => {
@@ -286,6 +286,27 @@ export default function App() {
           : curr
       );
     }, 1800);
+  };
+
+  const handleSimulateIncomingCall = () => {
+    if (dialingTimerRef.current) {
+      window.clearTimeout(dialingTimerRef.current);
+      dialingTimerRef.current = null;
+    }
+    const nextPoster =
+      lastPosterThemeRef.current < 0
+        ? Math.floor(Math.random() * 8)
+        : (lastPosterThemeRef.current + 1 + Math.floor(Math.random() * 7)) % 8;
+    lastPosterThemeRef.current = nextPoster;
+
+    const sampleContact = contacts[0];
+    setCallSession({
+      displayName: sampleContact?.name || 'Incoming Caller',
+      number: sampleContact?.number || '+91 98765 43210',
+      status: 'ringing',
+      connectedAt: null,
+      posterThemeIndex: nextPoster,
+    });
   };
 
   const handleEndCall = () => {
@@ -418,6 +439,12 @@ export default function App() {
     setDesktopListTab('contacts');
   };
 
+  const openInstantVoice = () => {
+    unlockVoiceSpeech();
+    setVoiceOpen(true);
+    setVoiceListenToken((t) => t + 1);
+  };
+
   const useRealTelLinks = callBehavior === 'real_tel';
 
   return (
@@ -462,24 +489,6 @@ export default function App() {
               }`}
             >
               Contacts
-            </button>
-            <button
-              type="button"
-              onClick={() => setDesktopRightTab('keypad')}
-              className={`transition-colors whitespace-nowrap shrink-0 hover:text-black dark:hover:text-white ${
-                desktopRightTab === 'keypad' ? 'text-[#0A84FF] dark:text-[#0A84FF]' : ''
-              }`}
-            >
-              Keypad
-            </button>
-            <button
-              type="button"
-              onClick={() => setDesktopRightTab('voice')}
-              className={`transition-colors whitespace-nowrap shrink-0 hover:text-black dark:hover:text-white ${
-                desktopRightTab === 'voice' ? 'text-[#0A84FF] dark:text-[#0A84FF]' : ''
-              }`}
-            >
-              Voice
             </button>
             <button
               type="button"
@@ -534,7 +543,7 @@ export default function App() {
 
       {/* Main Body */}
       <main className="relative min-h-0 flex-1 overflow-hidden">
-        {/* Mobile 4-Tab Layout */}
+        {/* Mobile 3-Tab Layout */}
         <div className="relative h-full lg:hidden">
           {mobileTab === 'recents' && (
             <RecentsTab
@@ -567,17 +576,27 @@ export default function App() {
               useRealTelLinks={useRealTelLinks}
               onNumberChange={setDialNumber}
               onCall={(num, name) => handleCall(num, name, false)}
-              onVoiceClick={() => setMobileTab('voice')}
               onSaveTypedNumber={handleSaveTypedNumber}
             />
           )}
-          {mobileTab === 'voice' && (
-            <VoiceTab
-              contacts={contacts}
-              useRealTelLinks={useRealTelLinks}
-              onCall={handleCall}
-            />
-          )}
+
+          {/* Glowing Voice Mic Icon Floating Directly Above Keypad Tab */}
+          <div className="pointer-events-none fixed right-[calc(16.666%-28px)] bottom-[76px] z-30">
+            <div className="relative flex items-center justify-center">
+              <span
+                aria-hidden="true"
+                className="voice-mic-glow-ring pointer-events-none absolute -inset-1.5 rounded-full bg-[#0A84FF] blur-md"
+              />
+              <button
+                type="button"
+                onClick={openInstantVoice}
+                aria-label="Voice dial"
+                className="pointer-events-auto relative flex h-14 w-14 items-center justify-center rounded-full bg-gradient-to-br from-[#0A84FF] to-[#32ADE6] text-white shadow-[0_0_24px_rgba(10,132,255,0.65)] transition-transform duration-150 hover:scale-105 active:scale-95"
+              >
+                <Mic className="h-6 w-6" />
+              </button>
+            </div>
+          </div>
         </div>
 
         {/* Desktop 2-Column Layout */}
@@ -608,60 +627,43 @@ export default function App() {
             )}
           </section>
 
-          <aside className="flex min-h-0 flex-col overflow-hidden rounded-2xl bg-white dark:bg-[#1C1C1E]">
+          <aside className="relative flex min-h-0 flex-col overflow-hidden rounded-2xl bg-white dark:bg-[#1C1C1E]">
             <div className="min-h-0 flex-1 overflow-hidden">
-              {desktopRightTab === 'keypad' ? (
-                <KeypadTab
-                  number={dialNumber}
-                  contacts={contacts}
-                  useRealTelLinks={useRealTelLinks}
-                  onNumberChange={setDialNumber}
-                  onCall={(num, name) => handleCall(num, name, false)}
-                  onVoiceClick={() => setDesktopRightTab('voice')}
-                  onSaveTypedNumber={handleSaveTypedNumber}
-                />
-              ) : (
-                <VoiceTab
-                  contacts={contacts}
-                  useRealTelLinks={useRealTelLinks}
-                  onCall={handleCall}
-                />
-              )}
+              <KeypadTab
+                number={dialNumber}
+                contacts={contacts}
+                useRealTelLinks={useRealTelLinks}
+                onNumberChange={setDialNumber}
+                onCall={(num, name) => handleCall(num, name, false)}
+                onSaveTypedNumber={handleSaveTypedNumber}
+              />
             </div>
-            <div className="grid shrink-0 grid-cols-2 border-t border-black/10 dark:border-white/10">
-              <button
-                type="button"
-                onClick={() => setDesktopRightTab('keypad')}
-                className={`flex items-center justify-center gap-2 py-3 text-xs font-semibold transition-colors ${
-                  desktopRightTab === 'keypad'
-                    ? 'text-[#0A84FF]'
-                    : 'text-[#8E8E93] hover:text-black dark:hover:text-white'
-                }`}
-              >
-                <Grid3x3 className="h-4 w-4" />
-                Keypad
-              </button>
-              <button
-                type="button"
-                onClick={() => setDesktopRightTab('voice')}
-                className={`flex items-center justify-center gap-2 border-l border-black/10 py-3 text-xs font-semibold transition-colors dark:border-white/10 ${
-                  desktopRightTab === 'voice'
-                    ? 'text-[#0A84FF]'
-                    : 'text-[#8E8E93] hover:text-black dark:hover:text-white'
-                }`}
-              >
-                <Mic className="h-4 w-4" />
-                Voice
-              </button>
+
+            {/* Glowing Voice Mic Icon Floating Above Keypad */}
+            <div className="pointer-events-none absolute right-5 bottom-5 z-20">
+              <div className="relative flex items-center justify-center">
+                <span
+                  aria-hidden="true"
+                  className="voice-mic-glow-ring pointer-events-none absolute -inset-1.5 rounded-full bg-[#0A84FF] blur-md"
+                />
+                <button
+                  type="button"
+                  onClick={openInstantVoice}
+                  aria-label="Voice dial"
+                  className="pointer-events-auto relative flex h-14 w-14 items-center justify-center rounded-full bg-gradient-to-br from-[#0A84FF] to-[#32ADE6] text-white shadow-[0_0_24px_rgba(10,132,255,0.65)] transition-transform duration-150 hover:scale-105 active:scale-95"
+                >
+                  <Mic className="h-6 w-6" />
+                </button>
+              </div>
             </div>
           </aside>
         </div>
       </main>
 
-      {/* Mobile Bottom Navigation */}
+      {/* Mobile Bottom Navigation (3 Tabs Only) */}
       <nav
         aria-label="Phone navigation"
-        className="grid h-16 shrink-0 grid-cols-4 border-t border-black/10 bg-white/95 backdrop-blur-md lg:hidden dark:border-white/10 dark:bg-[#1C1C1E]/95"
+        className="grid h-16 shrink-0 grid-cols-3 border-t border-black/10 bg-white/95 backdrop-blur-md lg:hidden dark:border-white/10 dark:bg-[#1C1C1E]/95"
       >
         <MobileTabButton
           active={mobileTab === 'recents'}
@@ -680,12 +682,6 @@ export default function App() {
           onClick={() => setMobileTab('keypad')}
           label="Keypad"
           icon={<Grid3x3 className="h-5 w-5" />}
-        />
-        <MobileTabButton
-          active={mobileTab === 'voice'}
-          onClick={() => setMobileTab('voice')}
-          label="Voice"
-          icon={<Mic className="h-5 w-5" />}
         />
       </nav>
 
@@ -727,12 +723,23 @@ export default function App() {
         onImportContacts={handleImportContacts}
         onClearRecents={() => setRecents([])}
         onOpenAndroidCode={() => setShowCodeModal(true)}
+        onSimulateIncomingCall={handleSimulateIncomingCall}
       />
 
       {/* Android Studio Project Viewer */}
       <AndroidCodeModal
         open={showCodeModal}
         onClose={() => setShowCodeModal(false)}
+      />
+
+      {/* Instant Voice Dialer Overlay */}
+      <VoiceOverlay
+        open={voiceOpen}
+        listenToken={voiceListenToken}
+        contacts={contacts}
+        useRealTelLinks={useRealTelLinks}
+        onCall={handleCall}
+        onClose={() => setVoiceOpen(false)}
       />
 
       {/* Optional In-App Call Screen */}

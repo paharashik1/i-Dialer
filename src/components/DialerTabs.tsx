@@ -3,7 +3,6 @@ import {
   Download,
   FileUp,
   Info,
-  Mic,
   Phone,
   PhoneIncoming,
   PhoneMissed,
@@ -569,7 +568,6 @@ interface KeypadTabProps {
   useRealTelLinks: boolean;
   onNumberChange: (next: string) => void;
   onCall: (number: string, name?: string | null) => void;
-  onVoiceClick: () => void;
   onSaveTypedNumber: (number: string) => void;
 }
 
@@ -602,7 +600,6 @@ export function KeypadTab({
   useRealTelLinks,
   onNumberChange,
   onCall,
-  onVoiceClick,
   onSaveTypedNumber,
 }: KeypadTabProps) {
   const zeroHoldTimer = useRef<number | null>(null);
@@ -623,17 +620,7 @@ export function KeypadTab({
   const hasNumber = number.trim().length > 0;
 
   return (
-    <div className="flex h-full flex-col justify-between px-6 pt-3 pb-6 select-none">
-      <div className="flex items-center justify-end">
-        <button
-          type="button"
-          onClick={onVoiceClick}
-          aria-label="Voice command"
-          className="flex h-11 w-11 items-center justify-center rounded-full text-[#0A84FF] transition-colors hover:bg-[#0A84FF]/10 active:scale-95"
-        >
-          <Mic className="h-5 w-5" />
-        </button>
-      </div>
+    <div className="flex h-full flex-col justify-between px-6 pt-4 pb-20 lg:pb-20 select-none">
 
       <div className="flex min-h-[82px] flex-col items-center justify-center px-2 text-center">
         <span className="max-w-full truncate font-mono text-[36px] font-normal tracking-tight tabular-nums text-black dark:text-white">

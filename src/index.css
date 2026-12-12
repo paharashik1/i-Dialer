@@ -12,3 +12,27 @@
     font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
   }
 }
+
+@keyframes micGlowPulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.34);
+    opacity: 0.14;
+  }
+}
+
+.voice-mic-glow-ring {
+  animation: micGlowPulse 2.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .voice-mic-glow-ring {
+    animation: none;
+    opacity: 0.35;
+  }
+}
+
