@@ -33,7 +33,11 @@ import {
   pickContactsFromDevice,
   triggerSystemPhoneCall,
 } from './phoneActions';
-import type { Contact, RecentCall } from './voiceCommand';
+import {
+  extractClipboardPhoneNumber,
+  type Contact,
+  type RecentCall,
+} from './voiceCommand';
 
 type TabKey = 'recents' | 'contacts' | 'keypad';
 
@@ -101,8 +105,12 @@ export default function App() {
   });
 
   const [mobileTab, setMobileTab] = useState<TabKey>('keypad');
+  const [tabHistory, setTabHistory] = useState<TabKey[]>([]);
+  const [recentsHistoryKey, setRecentsHistoryKey] = useState<string | null>(null);
   const [desktopListTab, setDesktopListTab] = useState<'recents' | 'contacts'>('contacts');
   const [dialNumber, setDialNumber] = useState('');
+  const [copiedNumber, setCopiedNumber] = useState<string | null>(null);
+  const dismissedCopiedRef = useRef<string | null>(null);
   const [prefillNewNumber, setPrefillNewNumber] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -117,6 +125,22 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const vcfInputRef = useRef<HTMLInputElement | null>(null);
   const lastPosterThemeRef = useRef<number>(-1);
+  const backGuardPushedRef = useRef(false);
+
+  const navigateMobileTab = (next: TabKey) => {
+    setMobileTab((curr) => {
+      if (curr === next) return curr;
+      if (next === 'keypad') {
+        setTabHistory([]);
+      } else {
+        setTabHistory((hist) => {
+          const withoutDup = hist[hist.length - 1] === curr ? hist : [...hist, curr];
+          return withoutDup.slice(-6);
+        });
+      }
+      return next;
+    });
+  };
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -217,6 +241,120 @@ export default function App() {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
   }, []);
+
+  // Auto-detect recently copied phone number whenever user focuses/opens the dialer
+  const checkClipboardForPhoneNumber = async (silent: boolean) => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.readText) {
+      if (!silent) showToast('Is browser me clipboard paste support nahi hai');
+      return;
+    }
+    try {
+      const text = await navigator.clipboard.readText();
+      const extracted = extractClipboardPhoneNumber(text);
+      if (extracted) {
+        if (!silent) {
+          dismissedCopiedRef.current = extracted;
+          setCopiedNumber(null);
+          setDialNumber(extracted);
+          showToast('Number paste ho gaya');
+        } else if (extracted !== dismissedCopiedRef.current) {
+          setCopiedNumber(extracted);
+        }
+      } else if (!silent) {
+        showToast('Clipboard me koi phone number nahi mila');
+      } else {
+        setCopiedNumber(null);
+      }
+    } catch {
+      if (!silent) showToast('Clipboard permission allow karo ya Ctrl+V dabao');
+    }
+  };
+
+  useEffect(() => {
+    checkClipboardForPhoneNumber(true);
+    const onFocus = () => {
+      checkClipboardForPhoneNumber(true);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        checkClipboardForPhoneNumber(true);
+      }
+    };
+    const onPaste = (e: ClipboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      const text = e.clipboardData?.getData('text') ?? '';
+      const extracted = extractClipboardPhoneNumber(text);
+      if (extracted) {
+        setDialNumber(extracted);
+        setCopiedNumber(null);
+        dismissedCopiedRef.current = extracted;
+        showToast('Number paste ho gaya');
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('paste', onPaste);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('paste', onPaste);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Step-by-step Back navigation ending at Keypad tab (then exits cleanly)
+  const hasStepBackState =
+    voiceOpen ||
+    settingsOpen ||
+    showCodeModal ||
+    Boolean(selectedContact) ||
+    Boolean(recentsHistoryKey) ||
+    mobileTab !== 'keypad';
+
+  useEffect(() => {
+    if (hasStepBackState && !backGuardPushedRef.current) {
+      window.history.pushState({ idialerStep: true }, '');
+      backGuardPushedRef.current = true;
+    }
+  }, [hasStepBackState]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      backGuardPushedRef.current = false;
+      if (voiceOpen) {
+        setVoiceOpen(false);
+        return;
+      }
+      if (showCodeModal) {
+        setShowCodeModal(false);
+        return;
+      }
+      if (settingsOpen) {
+        setSettingsOpen(false);
+        return;
+      }
+      if (selectedContact) {
+        setSelectedContact(null);
+        return;
+      }
+      if (recentsHistoryKey) {
+        setRecentsHistoryKey(null);
+        return;
+      }
+      if (mobileTab !== 'keypad') {
+        if (tabHistory.length > 0) {
+          const prevTab = tabHistory[tabHistory.length - 1];
+          setTabHistory((h) => h.slice(0, -1));
+          setMobileTab(prevTab);
+        } else {
+          setMobileTab('keypad');
+        }
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [voiceOpen, showCodeModal, settingsOpen, selectedContact, recentsHistoryKey, mobileTab, tabHistory]);
 
   const lookupContact = (rawNumber: string): Contact | undefined => {
     const cleanDigits = rawNumber.replace(/\D/g, '');
@@ -550,9 +688,12 @@ export default function App() {
               recents={recents}
               contacts={contacts}
               useRealTelLinks={useRealTelLinks}
+              selectedGroupKey={recentsHistoryKey}
+              onSelectedGroupKeyChange={setRecentsHistoryKey}
               onCall={(num, name) => handleCall(num, name, false)}
               onDeleteRecent={(id) => setRecents((prev) => prev.filter((r) => r.id !== id))}
               onInspectNumber={handleInspectNumber}
+              onQuickSaveContact={handleAddContact}
               onDownloadAndroidZip={downloadAndroidProjectZip}
             />
           )}
@@ -574,6 +715,18 @@ export default function App() {
               number={dialNumber}
               contacts={contacts}
               useRealTelLinks={useRealTelLinks}
+              copiedNumber={copiedNumber}
+              onPasteCopiedNumber={() => {
+                if (!copiedNumber) return;
+                setDialNumber(copiedNumber);
+                dismissedCopiedRef.current = copiedNumber;
+                setCopiedNumber(null);
+              }}
+              onDismissCopiedNumber={() => {
+                dismissedCopiedRef.current = copiedNumber;
+                setCopiedNumber(null);
+              }}
+              onManualPasteFromClipboard={() => checkClipboardForPhoneNumber(false)}
               onNumberChange={setDialNumber}
               onCall={(num, name) => handleCall(num, name, false)}
               onSaveTypedNumber={handleSaveTypedNumber}
@@ -607,9 +760,12 @@ export default function App() {
                 recents={recents}
                 contacts={contacts}
                 useRealTelLinks={useRealTelLinks}
+                selectedGroupKey={recentsHistoryKey}
+                onSelectedGroupKeyChange={setRecentsHistoryKey}
                 onCall={(num, name) => handleCall(num, name, false)}
                 onDeleteRecent={(id) => setRecents((prev) => prev.filter((r) => r.id !== id))}
                 onInspectNumber={handleInspectNumber}
+                onQuickSaveContact={handleAddContact}
                 onDownloadAndroidZip={downloadAndroidProjectZip}
               />
             ) : (
@@ -633,6 +789,18 @@ export default function App() {
                 number={dialNumber}
                 contacts={contacts}
                 useRealTelLinks={useRealTelLinks}
+                copiedNumber={copiedNumber}
+                onPasteCopiedNumber={() => {
+                  if (!copiedNumber) return;
+                  setDialNumber(copiedNumber);
+                  dismissedCopiedRef.current = copiedNumber;
+                  setCopiedNumber(null);
+                }}
+                onDismissCopiedNumber={() => {
+                  dismissedCopiedRef.current = copiedNumber;
+                  setCopiedNumber(null);
+                }}
+                onManualPasteFromClipboard={() => checkClipboardForPhoneNumber(false)}
                 onNumberChange={setDialNumber}
                 onCall={(num, name) => handleCall(num, name, false)}
                 onSaveTypedNumber={handleSaveTypedNumber}
@@ -667,19 +835,19 @@ export default function App() {
       >
         <MobileTabButton
           active={mobileTab === 'recents'}
-          onClick={() => setMobileTab('recents')}
+          onClick={() => navigateMobileTab('recents')}
           label="Recents"
           icon={<Clock className="h-5 w-5" />}
         />
         <MobileTabButton
           active={mobileTab === 'contacts'}
-          onClick={() => setMobileTab('contacts')}
+          onClick={() => navigateMobileTab('contacts')}
           label="Contacts"
           icon={<UserRound className="h-5 w-5" />}
         />
         <MobileTabButton
           active={mobileTab === 'keypad'}
-          onClick={() => setMobileTab('keypad')}
+          onClick={() => navigateMobileTab('keypad')}
           label="Keypad"
           icon={<Grid3x3 className="h-5 w-5" />}
         />

@@ -539,6 +539,50 @@ export function hasExplicitBargeInCue(alternatives: string[]): boolean {
   return tokens.some(check) || latinTokens.some(check);
 }
 
+export function formatNumberForSpeech(rawNumber: string): string {
+  const cleaned = rawNumber.trim();
+  const hasPlus = cleaned.startsWith('+');
+  const digits = cleaned.replace(/\D/g, '');
+  if (!digits) return cleaned;
+
+  // Group digits cleanly (e.g. 9 8 7 6, 5 4 3, 2 1 0) so TTS reads naturally instead of billions
+  const groups: string[] = [];
+  if (digits.length === 10) {
+    groups.push(digits.slice(0, 4).split('').join(' '));
+    groups.push(digits.slice(4, 7).split('').join(' '));
+    groups.push(digits.slice(7).split('').join(' '));
+  } else if (digits.length === 12 && digits.startsWith('91')) {
+    groups.push('9 1');
+    groups.push(digits.slice(2, 6).split('').join(' '));
+    groups.push(digits.slice(6, 9).split('').join(' '));
+    groups.push(digits.slice(9).split('').join(' '));
+  } else {
+    for (let i = 0; i < digits.length; i += 3) {
+      groups.push(digits.slice(i, i + 3).split('').join(' '));
+    }
+  }
+  return `${hasPlus ? 'plus ' : ''}${groups.join(', ')}`;
+}
+
+export function extractClipboardPhoneNumber(raw: string): string | null {
+  const text = raw.trim();
+  if (!text || text.length > 160) return null;
+
+  // Match a phone-like sequence (optional +, digits separated by spaces/dashes/parens/dots)
+  const matches = text.match(/\+?\d[\d\s\-().]{5,20}\d/g);
+  if (!matches) return null;
+
+  for (const candidate of matches) {
+    const trimmed = candidate.trim();
+    const hasPlus = trimmed.startsWith('+');
+    const digits = trimmed.replace(/\D/g, '');
+    if (digits.length >= 6 && digits.length <= 15) {
+      return hasPlus ? `+${digits}` : digits;
+    }
+  }
+  return null;
+}
+
 export function isLikelyTtsPromptEcho(
   alternatives: string[],
   pending: VoiceResult,
@@ -550,6 +594,10 @@ export function isLikelyTtsPromptEcho(
   if (
     lowerCombined.includes('who would you like') ||
     lowerCombined.includes('would you like to call') ||
+    lowerCombined.includes('would you like me to call') ||
+    lowerCombined.includes('should i call') ||
+    lowerCombined.includes('should i dial') ||
+    lowerCombined.includes('i found') ||
     lowerCombined.includes('kisko call karna') ||
     lowerCombined.includes('call this number')
   ) {

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronRight,
+  ClipboardPaste,
   Download,
   FileUp,
   Info,
@@ -56,9 +57,12 @@ interface RecentsTabProps {
   recents: RecentCall[];
   contacts: Contact[];
   useRealTelLinks: boolean;
+  selectedGroupKey?: string | null;
+  onSelectedGroupKeyChange?: (key: string | null) => void;
   onCall: (number: string, name?: string | null) => void;
   onDeleteRecent: (id: string) => void;
   onInspectNumber: (number: string, name?: string | null) => void;
+  onQuickSaveContact: (name: string, number: string, label: string) => void;
   onDownloadAndroidZip: () => void;
 }
 
@@ -66,14 +70,45 @@ export function RecentsTab({
   recents,
   contacts,
   useRealTelLinks,
+  selectedGroupKey: controlledGroupKey,
+  onSelectedGroupKeyChange,
   onCall,
   onDeleteRecent,
   onInspectNumber,
+  onQuickSaveContact,
   onDownloadAndroidZip,
 }: RecentsTabProps) {
   const [filter, setFilter] = useState<'all' | 'missed'>('all');
   const [editing, setEditing] = useState(false);
-  const [selectedGroupKey, setSelectedGroupKey] = useState<string | null>(null);
+  const [internalGroupKey, setInternalGroupKey] = useState<string | null>(null);
+  const [saveModalNumber, setSaveModalNumber] = useState<string | null>(null);
+  const [saveName, setSaveName] = useState('');
+  const [saveLabel, setSaveLabel] = useState<'mobile' | 'home' | 'work'>('mobile');
+
+  const selectedGroupKey =
+    controlledGroupKey !== undefined ? controlledGroupKey : internalGroupKey;
+  const setSelectedGroupKey = (next: string | null) => {
+    if (onSelectedGroupKeyChange) {
+      onSelectedGroupKeyChange(next);
+    } else {
+      setInternalGroupKey(next);
+    }
+  };
+
+  const openQuickSaveModal = (rawNumber: string) => {
+    setSaveModalNumber(rawNumber.trim());
+    setSaveName('');
+    setSaveLabel('mobile');
+  };
+
+  const handleQuickSaveSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!saveModalNumber || !saveName.trim()) return;
+    onQuickSaveContact(saveName.trim(), saveModalNumber, saveLabel);
+    setSaveModalNumber(null);
+    setSaveName('');
+    setSelectedGroupKey(null);
+  };
 
   const visible = useMemo(
     () => (filter === 'missed' ? recents.filter((r) => r.type === 'missed') : recents),
@@ -82,11 +117,17 @@ export function RecentsTab({
 
   const mergedGroups = useMemo<MergedRecentGroup[]>(() => {
     const resolveName = (item: RecentCall): { title: string; hasSavedName: boolean } => {
-      if (item.name?.trim()) return { title: item.name.trim(), hasSavedName: true };
       const tail = item.number.replace(/\D/g, '').slice(-10);
       if (tail.length >= 7) {
         const found = contacts.find((c) => c.number.replace(/\D/g, '').endsWith(tail));
         if (found?.name?.trim()) return { title: found.name.trim(), hasSavedName: true };
+      }
+      const trimmedName = item.name?.trim();
+      if (
+        trimmedName &&
+        trimmedName.replace(/\D/g, '') !== item.number.replace(/\D/g, '')
+      ) {
+        return { title: trimmedName, hasSavedName: true };
       }
       return { title: item.number || 'Unknown', hasSavedName: false };
     };
@@ -260,27 +301,40 @@ export function RecentsTab({
                       <ChevronRight className="h-4 w-4 shrink-0 text-[#C7C7CC] dark:text-[#48484A]" />
                     </button>
 
-                    {/* Direct quick-call button on the right */}
+                    {/* Direct Add-to-Contacts & Quick-Call buttons on the right */}
                     {!editing && (
-                      useRealTelLinks ? (
-                        <a
-                          href={sanitizeTelHref(group.primaryNumber)}
-                          onClick={() => onCall(group.primaryNumber, callNameArg)}
-                          aria-label={`Call ${group.displayName}`}
-                          className="mr-3 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#34C759]/15 text-[#34C759] transition-colors hover:bg-[#34C759]/25"
-                        >
-                          <Phone className="h-4 w-4 fill-current" />
-                        </a>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => onCall(group.primaryNumber, callNameArg)}
-                          aria-label={`Call ${group.displayName}`}
-                          className="mr-3 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#34C759]/15 text-[#34C759] transition-colors hover:bg-[#34C759]/25"
-                        >
-                          <Phone className="h-4 w-4 fill-current" />
-                        </button>
-                      )
+                      <div className="mr-3 flex shrink-0 items-center gap-2">
+                        {!group.hasSavedName && group.primaryNumber.trim() && (
+                          <button
+                            type="button"
+                            onClick={() => openQuickSaveModal(group.primaryNumber)}
+                            aria-label={`Add ${group.primaryNumber} to contacts`}
+                            title="Add to Contacts"
+                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#0A84FF]/15 text-[#0A84FF] transition-colors hover:bg-[#0A84FF]/25"
+                          >
+                            <UserPlus className="h-4 w-4" />
+                          </button>
+                        )}
+                        {useRealTelLinks ? (
+                          <a
+                            href={sanitizeTelHref(group.primaryNumber)}
+                            onClick={() => onCall(group.primaryNumber, callNameArg)}
+                            aria-label={`Call ${group.displayName}`}
+                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#34C759]/15 text-[#34C759] transition-colors hover:bg-[#34C759]/25"
+                          >
+                            <Phone className="h-4 w-4 fill-current" />
+                          </a>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onCall(group.primaryNumber, callNameArg)}
+                            aria-label={`Call ${group.displayName}`}
+                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#34C759]/15 text-[#34C759] transition-colors hover:bg-[#34C759]/25"
+                          >
+                            <Phone className="h-4 w-4 fill-current" />
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                   {idx < mergedGroups.length - 1 && (
@@ -396,7 +450,17 @@ export function RecentsTab({
               </div>
             </div>
 
-            <div className="border-t border-[#E5E5EA] p-4 dark:border-[#2C2C2E]">
+            <div className="space-y-2.5 border-t border-[#E5E5EA] p-4 dark:border-[#2C2C2E]">
+              {!selectedGroup.hasSavedName && selectedGroup.primaryNumber.trim() && (
+                <button
+                  type="button"
+                  onClick={() => openQuickSaveModal(selectedGroup.primaryNumber)}
+                  className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[#0A84FF] py-3 text-sm font-semibold text-white transition-opacity hover:opacity-95"
+                >
+                  <UserPlus className="h-4 w-4" />
+                  Add to Contacts
+                </button>
+              )}
               {useRealTelLinks ? (
                 <a
                   href={sanitizeTelHref(selectedGroup.primaryNumber)}
@@ -430,6 +494,87 @@ export function RecentsTab({
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Quick Save to Contacts Modal directly from Recents */}
+      {saveModalNumber && (
+        <div
+          className="fixed inset-0 z-[60] flex items-end justify-center bg-black/55 p-0 sm:items-center sm:p-4"
+          onClick={() => setSaveModalNumber(null)}
+        >
+          <form
+            onSubmit={handleQuickSaveSubmit}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md space-y-3.5 rounded-t-3xl bg-[#F2F2F7] p-5 shadow-2xl sm:rounded-3xl dark:bg-[#1C1C1E]"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[#0A84FF]/15 text-[#0A84FF]">
+                  <UserPlus className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-black dark:text-white">
+                    Add to Contacts
+                  </h2>
+                  <p className="font-mono text-xs tabular-nums text-[#8E8E93]">
+                    {saveModalNumber}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSaveModalNumber(null)}
+                aria-label="Close add contact"
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-black/5 text-[#636366] hover:bg-black/10 dark:bg-white/10 dark:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              <input
+                type="text"
+                value={saveName}
+                onChange={(e) => setSaveName(e.target.value)}
+                placeholder="Contact name (e.g. Rahul, Papa)"
+                autoFocus
+                required
+                className="w-full rounded-xl bg-white px-3.5 py-3 text-sm text-black placeholder:text-[#8E8E93] focus:outline-2 focus:outline-[#0A84FF] dark:bg-[#2C2C2E] dark:text-white"
+              />
+              <input
+                type="tel"
+                value={saveModalNumber}
+                onChange={(e) => setSaveModalNumber(e.target.value)}
+                placeholder="Phone number"
+                required
+                className="w-full rounded-xl bg-white px-3.5 py-3 font-mono text-sm text-black placeholder:text-[#8E8E93] focus:outline-2 focus:outline-[#0A84FF] dark:bg-[#2C2C2E] dark:text-white"
+              />
+              <div className="flex items-center gap-2">
+                {(['mobile', 'home', 'work'] as const).map((opt) => (
+                  <button
+                    key={opt}
+                    type="button"
+                    onClick={() => setSaveLabel(opt)}
+                    className={`flex-1 rounded-xl py-2 text-xs font-semibold capitalize ${
+                      saveLabel === opt
+                        ? 'bg-[#0A84FF] text-white'
+                        : 'bg-white text-[#636366] dark:bg-[#2C2C2E] dark:text-[#AEAEB2]'
+                    }`}
+                  >
+                    {opt}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              className="w-full rounded-2xl bg-[#34C759] py-3 text-sm font-semibold text-white transition-opacity hover:opacity-95"
+            >
+              Save Contact
+            </button>
+          </form>
         </div>
       )}
     </div>
@@ -774,6 +919,10 @@ interface KeypadTabProps {
   number: string;
   contacts: Contact[];
   useRealTelLinks: boolean;
+  copiedNumber?: string | null;
+  onPasteCopiedNumber?: () => void;
+  onDismissCopiedNumber?: () => void;
+  onManualPasteFromClipboard?: () => void;
   onNumberChange: (next: string) => void;
   onCall: (number: string, name?: string | null) => void;
   onSaveTypedNumber: (number: string) => void;
@@ -806,6 +955,10 @@ export function KeypadTab({
   number,
   contacts,
   useRealTelLinks,
+  copiedNumber,
+  onPasteCopiedNumber,
+  onDismissCopiedNumber,
+  onManualPasteFromClipboard,
   onNumberChange,
   onCall,
   onSaveTypedNumber,
@@ -826,6 +979,7 @@ export function KeypadTab({
   };
 
   const hasNumber = number.trim().length > 0;
+  const showCopiedBanner = Boolean(copiedNumber && copiedNumber !== number.trim());
 
   return (
     <div className="flex h-full flex-col justify-between px-6 pt-4 pb-20 lg:pb-20 select-none">
@@ -834,7 +988,7 @@ export function KeypadTab({
         <span className="max-w-full truncate font-mono text-[36px] font-normal tracking-tight tabular-nums text-black dark:text-white">
           {number || '\u00A0'}
         </span>
-        <div className="mt-1 min-h-[24px]">
+        <div className="mt-1 min-h-[28px]">
           {smartMatch ? (
             useRealTelLinks ? (
               <a
@@ -860,6 +1014,34 @@ export function KeypadTab({
               className="text-sm font-medium text-[#0A84FF] hover:underline"
             >
               Add Number
+            </button>
+          ) : showCopiedBanner ? (
+            <div className="inline-flex max-w-full items-center gap-2 rounded-xl bg-[#0A84FF]/12 px-3 py-1.5 text-left">
+              <button
+                type="button"
+                onClick={() => onPasteCopiedNumber?.()}
+                className="flex min-w-0 items-center gap-2 text-xs font-semibold text-[#0A84FF]"
+              >
+                <ClipboardPaste className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate font-mono tabular-nums">Paste {copiedNumber}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onDismissCopiedNumber?.()}
+                aria-label="Dismiss copied number"
+                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[#8E8E93] hover:bg-black/10 dark:hover:bg-white/10"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          ) : !hasNumber && onManualPasteFromClipboard ? (
+            <button
+              type="button"
+              onClick={onManualPasteFromClipboard}
+              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium text-[#0A84FF] hover:bg-[#0A84FF]/10"
+            >
+              <ClipboardPaste className="h-3.5 w-3.5" />
+              Paste Number
             </button>
           ) : null}
         </div>

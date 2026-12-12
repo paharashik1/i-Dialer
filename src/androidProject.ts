@@ -1043,6 +1043,48 @@ fun hasExplicitBargeInCue(alternatives: List<String>): Boolean {
     return tokens.any(::matchesCue) || latinTokens.any(::matchesCue)
 }
 
+fun formatNumberForSpeech(rawNumber: String): String {
+    val cleaned = rawNumber.trim()
+    val hasPlus = cleaned.startsWith("+")
+    val digits = cleaned.filter { it.isDigit() }
+    if (digits.isEmpty()) return cleaned
+    val groups = mutableListOf<String>()
+    if (digits.length == 10) {
+        groups.add(digits.substring(0, 4).toCharArray().joinToString(" "))
+        groups.add(digits.substring(4, 7).toCharArray().joinToString(" "))
+        groups.add(digits.substring(7).toCharArray().joinToString(" "))
+    } else if (digits.length == 12 && digits.startsWith("91")) {
+        groups.add("9 1")
+        groups.add(digits.substring(2, 6).toCharArray().joinToString(" "))
+        groups.add(digits.substring(6, 9).toCharArray().joinToString(" "))
+        groups.add(digits.substring(9).toCharArray().joinToString(" "))
+    } else {
+        var i = 0
+        while (i < digits.length) {
+            val end = (i + 3).coerceAtMost(digits.length)
+            groups.add(digits.substring(i, end).toCharArray().joinToString(" "))
+            i = end
+        }
+    }
+    return (if (hasPlus) "plus " else "") + groups.joinToString(", ")
+}
+
+private val CLIPBOARD_PHONE_REGEX = Regex("\\\\+?\\\\d[\\\\d\\\\s\\\\-().]{5,20}\\\\d")
+
+fun extractClipboardPhoneNumber(raw: String): String? {
+    val text = raw.trim()
+    if (text.isEmpty() || text.length > 160) return null
+    for (match in CLIPBOARD_PHONE_REGEX.findAll(text)) {
+        val candidate = match.value.trim()
+        val hasPlus = candidate.startsWith("+")
+        val digits = candidate.filter { it.isDigit() }
+        if (digits.length in 6..15) {
+            return if (hasPlus) "+\$digits" else digits
+        }
+    }
+    return null
+}
+
 fun isLikelyTtsPromptEcho(
     alternatives: List<String>,
     pending: VoiceResult,
@@ -1053,6 +1095,10 @@ fun isLikelyTtsPromptEcho(
     val lowerCombined = alternatives.joinToString(" ").lowercase()
     if (lowerCombined.contains("who would you like") ||
         lowerCombined.contains("would you like to call") ||
+        lowerCombined.contains("would you like me to call") ||
+        lowerCombined.contains("should i call") ||
+        lowerCombined.contains("should i dial") ||
+        lowerCombined.contains("i found") ||
         lowerCombined.contains("kisko call karna") ||
         lowerCombined.contains("call this number")
     ) {
@@ -2450,6 +2496,7 @@ private fun SwapCanvasIcon(tint: Color, modifier: Modifier = Modifier) {
 
 import android.app.Activity
 import android.telecom.Call
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -2472,6 +2519,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.DateRange
@@ -2563,8 +2611,12 @@ fun IDialerApp(
     isDefaultDialer: Boolean,
     selectedTab: Int,
     onSelectTab: (Int) -> Unit,
+    onStepBackTab: () -> Unit,
     dialNumber: String,
     onDialNumberChange: (String) -> Unit,
+    copiedPhoneNumber: String?,
+    onPasteCopiedNumber: () -> Unit,
+    onDismissCopiedNumber: () -> Unit,
     recents: List<RecentCall>,
     contacts: List<Contact>,
     voiceState: VoiceUiState,
@@ -2576,6 +2628,7 @@ fun IDialerApp(
     onRequestDefaultDialer: () -> Unit,
     onOpenAppSettings: () -> Unit,
     onPlaceCall: (String) -> Unit,
+    onSaveContact: (String) -> Unit,
     onReturnToCall: () -> Unit,
     updateState: UpdateUiState,
     onInstallUpdate: () -> Unit,
@@ -2594,6 +2647,11 @@ fun IDialerApp(
             onOpenAppSettings = onOpenAppSettings
         )
         return
+    }
+
+    // Step-by-step Back navigation: non-Keypad tabs step back until Keypad (2); Keypad exits app
+    BackHandler(enabled = selectedTab != 2) {
+        onStepBackTab()
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -2638,10 +2696,18 @@ fun IDialerApp(
                     }
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         when (selectedTab) {
-                            0 -> RecentsScreen(recents = recents, contacts = contacts, onCallClick = onPlaceCall)
+                            0 -> RecentsScreen(
+                                recents = recents,
+                                contacts = contacts,
+                                onCallClick = onPlaceCall,
+                                onSaveContactClick = onSaveContact
+                            )
                             1 -> ContactsScreen(contacts = contacts, onCallClick = onPlaceCall)
                             else -> KeypadScreen(
                                 number = dialNumber,
+                                copiedNumber = copiedPhoneNumber,
+                                onPasteCopied = onPasteCopiedNumber,
+                                onDismissCopied = onDismissCopiedNumber,
                                 onNumberChange = onDialNumberChange,
                                 onCallClick = onPlaceCall
                             )
@@ -2943,6 +3009,7 @@ private fun PermissionNeededScreen(
 private data class MergedRecentGroup(
     val key: String,
     val displayName: String,
+    val isSavedContact: Boolean,
     val primaryNumber: String,
     val latestCall: RecentCall,
     val calls: List<RecentCall>
@@ -2952,7 +3019,8 @@ private data class MergedRecentGroup(
 private fun RecentsScreen(
     recents: List<RecentCall>,
     contacts: List<Contact>,
-    onCallClick: (String) -> Unit
+    onCallClick: (String) -> Unit,
+    onSaveContactClick: (String) -> Unit
 ) {
     val darkTheme = isSystemInDarkTheme()
     val cardColor = if (darkTheme) IosDarkCard else Color.White
@@ -2965,6 +3033,10 @@ private fun RecentsScreen(
 
     var showMissedOnly by remember { mutableStateOf(false) }
     var selectedGroupKey by remember { mutableStateOf<String?>(null) }
+
+    BackHandler(enabled = selectedGroupKey != null) {
+        selectedGroupKey = null
+    }
 
     val contactNameByTail = remember(contacts) {
         val map = HashMap<String, String>()
@@ -2981,12 +3053,18 @@ private fun RecentsScreen(
         val filtered = if (showMissedOnly) recents.filter { it.isMissed } else recents
         val map = LinkedHashMap<String, MutableList<RecentCall>>()
         val names = HashMap<String, String>()
+        val savedFlags = HashMap<String, Boolean>()
         val numbers = HashMap<String, String>()
 
         for (item in filtered) {
             val tail = item.number.filter { it.isDigit() }.takeLast(10)
-            val savedName = item.name?.trim()?.takeIf { it.isNotBlank() }
-                ?: if (tail.length >= 7) contactNameByTail[tail] else null
+            val matchedContactName = if (tail.length >= 7) contactNameByTail[tail] else null
+            val rawDigits = item.number.filter { it.isDigit() }
+            val cachedName = item.name?.trim()?.takeIf {
+                it.isNotBlank() && (rawDigits.isBlank() || it.filter { ch -> ch.isDigit() } != rawDigits)
+            }
+            val savedName = matchedContactName ?: cachedName
+            val isSavedInContacts = matchedContactName != null
             val display = savedName ?: item.number.ifBlank { "Unknown" }
             val key = if (savedName != null) {
                 "name:\${savedName.lowercase()}"
@@ -2996,6 +3074,7 @@ private fun RecentsScreen(
             val bucket = map.getOrPut(key) { mutableListOf() }
             bucket.add(item)
             if (!names.containsKey(key)) names[key] = display
+            if (isSavedInContacts) savedFlags[key] = true else savedFlags.putIfAbsent(key, false)
             if (!numbers.containsKey(key) && item.number.isNotBlank()) numbers[key] = item.number
         }
 
@@ -3004,6 +3083,7 @@ private fun RecentsScreen(
             MergedRecentGroup(
                 key = key,
                 displayName = names[key] ?: sorted.first().displayTitle,
+                isSavedContact = savedFlags[key] == true,
                 primaryNumber = numbers[key] ?: sorted.first().number,
                 latestCall = sorted.first(),
                 calls = sorted
@@ -3098,7 +3178,20 @@ private fun RecentsScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    if (!group.isSavedContact && group.primaryNumber.isNotBlank()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .clip(CircleShape)
+                                                .background(IosBlue.copy(alpha = 0.16f))
+                                                .clickable { onSaveContactClick(group.primaryNumber) },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(Icons.Filled.Add, "Add to Contacts", tint = IosBlue, modifier = Modifier.size(19.dp))
+                                        }
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                    }
                                     if (group.primaryNumber.isNotBlank()) {
                                         Box(
                                             modifier = Modifier
@@ -3221,6 +3314,23 @@ private fun RecentsScreen(
 
                         if (selectedGroup.primaryNumber.isNotBlank()) {
                             Spacer(modifier = Modifier.height(10.dp))
+                            if (!selectedGroup.isSavedContact) {
+                                Button(
+                                    onClick = {
+                                        val num = selectedGroup.primaryNumber
+                                        selectedGroupKey = null
+                                        onSaveContactClick(num)
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = IosBlue),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                                ) {
+                                    Icon(Icons.Filled.Add, "Add to Contacts", tint = Color.White, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Add to Contacts", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                            }
                             Button(
                                 onClick = {
                                     val num = selectedGroup.primaryNumber
@@ -3251,6 +3361,9 @@ private fun ContactsScreen(contacts: List<Contact>, onCallClick: (String) -> Uni
     val dividerColor = if (darkTheme) Color(0xFF2C2C2E) else Color(0xFFE5E5EA)
     val searchBg = if (darkTheme) Color(0xFF1C1C1E) else Color(0xFFE5E5EA)
     var query by remember { mutableStateOf("") }
+    BackHandler(enabled = query.isNotEmpty()) {
+        query = ""
+    }
     val filtered = remember(contacts, query) {
         val q = query.trim()
         if (q.isEmpty()) contacts else {
@@ -3293,19 +3406,81 @@ private fun ContactsScreen(contacts: List<Contact>, onCallClick: (String) -> Uni
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun KeypadScreen(number: String, onNumberChange: (String) -> Unit, onCallClick: (String) -> Unit) {
+private fun KeypadScreen(
+    number: String,
+    copiedNumber: String?,
+    onPasteCopied: () -> Unit,
+    onDismissCopied: () -> Unit,
+    onNumberChange: (String) -> Unit,
+    onCallClick: (String) -> Unit
+) {
     val darkTheme = isSystemInDarkTheme()
     val haptic = LocalHapticFeedback.current
     val primaryText = if (darkTheme) Color.White else Color.Black
     val keyBg = if (darkTheme) Color(0xFF333333) else Color(0xFFE5E5EA)
+    val showCopiedChip = !copiedNumber.isNullOrBlank() && copiedNumber != number.trim()
     val rows = listOf(listOf("1" to "", "2" to "ABC", "3" to "DEF"), listOf("4" to "GHI", "5" to "JKL", "6" to "MNO"), listOf("7" to "PQRS", "8" to "TUV", "9" to "WXYZ"), listOf("*" to "", "0" to "+", "#" to ""))
     Column(
-        modifier = Modifier.fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 86.dp),
+        modifier = Modifier.fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 86.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        Box(modifier = Modifier.fillMaxWidth().height(64.dp), contentAlignment = Alignment.Center) {
-            Text(number, color = primaryText, fontSize = 36.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(modifier = Modifier.fillMaxWidth().height(56.dp), contentAlignment = Alignment.Center) {
+                Text(number, color = primaryText, fontSize = 36.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+            }
+            if (showCopiedChip) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Surface(
+                    color = IosBlue.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onPasteCopied()
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = "Paste copied number",
+                                color = IosBlue,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = copiedNumber.orEmpty(),
+                                color = primaryText,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Surface(color = IosBlue, shape = RoundedCornerShape(999.dp)) {
+                            Text(
+                                text = "Paste",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = onDismissCopied,
+                            modifier = Modifier.size(30.dp)
+                        ) {
+                            Icon(Icons.Filled.Clear, "Dismiss", tint = IosSecondaryText, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
         }
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
             for (row in rows) {
@@ -3372,6 +3547,10 @@ private fun VoiceOverlaySheet(
         state.stage == "speaking_and_listening"
     val isSpeakingOnly = state.stage == "speaking"
     val isCalling = state.stage == "calling"
+
+    BackHandler(enabled = !isCalling) {
+        onClose()
+    }
 
     Box(
         modifier = Modifier
@@ -3702,13 +3881,16 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.content.ClipboardManager
 import android.os.Looper
+import android.provider.ContactsContract
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -3741,7 +3923,10 @@ class MainActivity : ComponentActivity() {
     private var hasAllPermissions by mutableStateOf(false)
     private var isDefaultDialer by mutableStateOf(false)
     private var selectedTab by mutableIntStateOf(2)
+    private val tabBackStack = ArrayDeque<Int>()
     private var dialNumber by mutableStateOf("")
+    private var copiedPhoneNumber by mutableStateOf<String?>(null)
+    private var dismissedCopiedNumber: String? = null
     private var recentsList by mutableStateOf<List<RecentCall>>(emptyList())
     private var contactsList by mutableStateOf<List<Contact>>(emptyList())
     private var voiceState by mutableStateOf(VoiceUiState())
@@ -3865,9 +4050,23 @@ class MainActivity : ComponentActivity() {
                     hasPermissions = hasAllPermissions,
                     isDefaultDialer = isDefaultDialer,
                     selectedTab = selectedTab,
-                    onSelectTab = { selectedTab = it },
+                    onSelectTab = { navigateToTab(it) },
+                    onStepBackTab = { stepBackTab() },
                     dialNumber = dialNumber,
                     onDialNumberChange = { dialNumber = it },
+                    copiedPhoneNumber = copiedPhoneNumber,
+                    onPasteCopiedNumber = {
+                        val num = copiedPhoneNumber
+                        if (!num.isNullOrBlank()) {
+                            dialNumber = num
+                            dismissedCopiedNumber = num
+                            copiedPhoneNumber = null
+                        }
+                    },
+                    onDismissCopiedNumber = {
+                        dismissedCopiedNumber = copiedPhoneNumber
+                        copiedPhoneNumber = null
+                    },
                     recents = recentsList,
                     contacts = contactsList,
                     voiceState = voiceState,
@@ -3881,6 +4080,7 @@ class MainActivity : ComponentActivity() {
                     onRequestDefaultDialer = { requestDefaultDialerRole(force = true) },
                     onOpenAppSettings = { openAppSettings() },
                     onPlaceCall = { number -> placeCall(this@MainActivity, number) },
+                    onSaveContact = { number -> openAddContactIntent(number) },
                     onReturnToCall = { openInCallScreen() },
                     updateState = updateState,
                     onInstallUpdate = { startRemoteUpdateDownload() },
@@ -3893,6 +4093,73 @@ class MainActivity : ComponentActivity() {
         }
 
         checkRemoteUpdateInBackground(force = true)
+    }
+
+    private fun navigateToTab(nextTab: Int) {
+        if (nextTab == selectedTab) return
+        if (nextTab == 2) {
+            tabBackStack.clear()
+        } else {
+            if (tabBackStack.lastOrNull() != selectedTab) {
+                tabBackStack.addLast(selectedTab)
+                while (tabBackStack.size > 6) {
+                    tabBackStack.removeFirst()
+                }
+            }
+        }
+        selectedTab = nextTab
+    }
+
+    private fun stepBackTab() {
+        if (tabBackStack.isNotEmpty()) {
+            selectedTab = tabBackStack.removeLast()
+        } else if (selectedTab != 2) {
+            selectedTab = 2
+        }
+    }
+
+    private fun refreshClipboardPhoneNumber() {
+        try {
+            val cm = getSystemService(ClipboardManager::class.java) ?: return
+            if (!cm.hasPrimaryClip()) {
+                copiedPhoneNumber = null
+                return
+            }
+            val clip = cm.primaryClip ?: return
+            if (clip.itemCount <= 0) return
+            val rawText = clip.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+            val extracted = extractClipboardPhoneNumber(rawText)
+            if (extracted != null) {
+                if (extracted != dismissedCopiedNumber && extracted != dialNumber.trim()) {
+                    copiedPhoneNumber = extracted
+                }
+            } else {
+                copiedPhoneNumber = null
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun openAddContactIntent(rawNumber: String) {
+        val cleanNumber = rawNumber.trim()
+        if (cleanNumber.isBlank()) return
+        val insertIntent = Intent(ContactsContract.Intents.Insert.ACTION).apply {
+            type = ContactsContract.RawContacts.CONTENT_TYPE
+            putExtra(ContactsContract.Intents.Insert.PHONE, cleanNumber)
+        }
+        try {
+            startActivity(insertIntent)
+        } catch (_: ActivityNotFoundException) {
+            val fallback = Intent(Intent.ACTION_INSERT_OR_EDIT).apply {
+                type = ContactsContract.Contacts.CONTENT_ITEM_TYPE
+                putExtra(ContactsContract.Intents.Insert.PHONE, cleanNumber)
+            }
+            try {
+                startActivity(fallback)
+            } catch (_: Exception) {
+                Toast.makeText(this, "Contacts app open nahi ho paaya", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun openInCallScreen() {
@@ -3932,12 +4199,24 @@ class MainActivity : ComponentActivity() {
         openUpdateDownloadInBrowser(this, info.downloadUrl)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            refreshClipboardPhoneNumber()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         isDefaultDialer = checkIsDefaultDialer()
         hasAllPermissions = checkAllPermissionsGranted()
         if (hasAllPermissions) refreshTick++
         checkRemoteUpdateInBackground(force = false)
+        mainHandler.postDelayed({
+            if (!isFinishing && !isDestroyed) {
+                refreshClipboardPhoneNumber()
+            }
+        }, 180L)
     }
 
     override fun onPause() {
@@ -4071,22 +4350,73 @@ class MainActivity : ComponentActivity() {
     private fun canUseHeadlessRecognizer(): Boolean =
         hasRecordAudioPermission() && SpeechRecognizer.isRecognitionAvailable(this)
 
+    private fun selectMostNaturalVoice(engine: TextToSpeech) {
+        try {
+            val available = engine.voices ?: return
+            var bestVoice: Voice? = null
+            var bestScore = Int.MIN_VALUE
+            for (v in available) {
+                val loc = v.locale ?: continue
+                if (!loc.language.equals("en", ignoreCase = true)) continue
+                val features = v.features.orEmpty()
+                if (features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) continue
+
+                var score = 0
+                if (loc.country.equals("IN", ignoreCase = true)) score += 55
+                else if (loc.country.equals("GB", ignoreCase = true)) score += 28
+                else if (loc.country.equals("US", ignoreCase = true)) score += 24
+                else score += 10
+
+                when {
+                    v.quality >= Voice.QUALITY_VERY_HIGH -> score += 48
+                    v.quality >= Voice.QUALITY_HIGH -> score += 34
+                    v.quality >= Voice.QUALITY_NORMAL -> score += 12
+                }
+                if (!v.isNetworkConnectionRequired) score += 14
+                if (v.latency <= Voice.LATENCY_NORMAL) score += 6
+
+                val n = v.name.lowercase()
+                if (n.contains("enc") || n.contains("end") || n.contains("ene") || n.contains("eef") ||
+                    n.contains("cxx") || n.contains("neural") || n.contains("natural") ||
+                    n.contains("wavenet") || n.contains("studio") || n.contains("hd")
+                ) {
+                    score += 24
+                }
+                if (n.contains("espeak") || n.contains("pico") || n.contains("legacy") || n.contains("compact")) {
+                    score -= 40
+                }
+
+                if (score > bestScore) {
+                    bestScore = score
+                    bestVoice = v
+                }
+            }
+            if (bestVoice != null) {
+                engine.voice = bestVoice
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun initTextToSpeech() {
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                val res = tts?.setLanguage(Locale("en", "IN"))
+                val engine = tts ?: return@TextToSpeech
+                val res = engine.setLanguage(Locale("en", "IN"))
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    tts?.setLanguage(Locale.US)
+                    engine.setLanguage(Locale.US)
                 }
-                tts?.setSpeechRate(0.96f)
-                tts?.setAudioAttributes(
+                selectMostNaturalVoice(engine)
+                engine.setPitch(1.03f)
+                engine.setSpeechRate(0.94f)
+                engine.setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
                 ttsReady = true
-                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
                     override fun onDone(utteranceId: String?) {
                         runOnUiThread { handleTtsFinished(utteranceId) }
@@ -4337,6 +4667,7 @@ class MainActivity : ComponentActivity() {
         destroySpeechRecognizer()
         voiceSessionId++
         val label = name?.let { toEnglishScript(it) }?.takeIf { it.isNotBlank() } ?: number
+        val spokenLabel = if (name != null && toEnglishScript(name).isNotBlank()) label else formatNumberForSpeech(number)
         val callMsg = "Calling \$label"
         pendingCallNumber = number
         voiceState = voiceState.copy(
@@ -4350,7 +4681,7 @@ class MainActivity : ComponentActivity() {
             speakingIndex = -1,
             bgListeningActive = false
         )
-        speakPrompt(callMsg, "DO_CALL", isCallingAnnouncement = true)
+        speakPrompt("Calling \$spokenLabel", "DO_CALL", isCallingAnnouncement = true)
     }
 
     private fun handleInitialVoiceResult(spoken: List<String>) {
@@ -4366,12 +4697,12 @@ class MainActivity : ComponentActivity() {
 
         when (parsed) {
             is VoiceResult.NoMatch -> {
-                speakPrompt("No match found.", "INFO_ONLY")
+                speakPrompt("Sorry, I couldn't find a matching contact. Please try saying the name again.", "INFO_ONLY")
             }
             is VoiceResult.Number -> {
                 val chunks = listOf(
-                    TtsSpeechChunk(parsed.number, 0),
-                    TtsSpeechChunk("Would you like to call this number?", -1)
+                    TtsSpeechChunk(formatNumberForSpeech(parsed.number), 0),
+                    TtsSpeechChunk("Should I dial this number?", -1)
                 )
                 speakChunksWithBackgroundListening(
                     chunks,
@@ -4383,7 +4714,7 @@ class MainActivity : ComponentActivity() {
                     val engName = toEnglishScript(parsed.contacts.first().name)
                     val chunks = listOf(
                         TtsSpeechChunk(engName, 0),
-                        TtsSpeechChunk("Would you like to call \$engName?", -1)
+                        TtsSpeechChunk("Should I call \$engName now?", -1)
                     )
                     speakChunksWithBackgroundListening(
                         chunks,
@@ -4393,9 +4724,10 @@ class MainActivity : ComponentActivity() {
                     val nameList = parsed.contacts.map { toEnglishScript(it.name) }
                     val chunks = buildList {
                         nameList.forEachIndexed { idx, name ->
-                            add(TtsSpeechChunk(name, idx))
+                            val spokenChunk = if (idx == nameList.lastIndex) "and \$name" else name
+                            add(TtsSpeechChunk(spokenChunk, idx))
                         }
-                        add(TtsSpeechChunk("Who would you like to call?", -1))
+                        add(TtsSpeechChunk("Who would you like me to call?", -1))
                     }
                     speakChunksWithBackgroundListening(
                         chunks,
@@ -4444,7 +4776,7 @@ class MainActivity : ComponentActivity() {
                     heardEnglish = voiceState.heardEnglish,
                     replyEnglish = outcome.heardEnglish
                 )
-                speakPrompt("Cancelled.", "CLOSE_AFTER")
+                speakPrompt("Okay, cancelled.", "CLOSE_AFTER")
                 return true
             }
             is VoiceConfirmOutcome.Unclear -> {
@@ -4452,6 +4784,9 @@ class MainActivity : ComponentActivity() {
                 val lower = spoken.joinToString(" ").lowercase()
                 if (lower.contains("who would you like") ||
                     lower.contains("would you like to call") ||
+                    lower.contains("would you like me to call") ||
+                    lower.contains("should i call") ||
+                    lower.contains("should i dial") ||
                     lower.contains("call this number")
                 ) {
                     return false

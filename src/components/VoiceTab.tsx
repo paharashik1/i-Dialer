@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Mic, Phone, RotateCcw, Send, Volume2, X } from 'lucide-react';
 import {
+  formatNumberForSpeech,
   isLikelyTtsPromptEcho,
   parseVoiceCommand,
   parseVoiceConfirmation,
@@ -45,9 +46,53 @@ function getSpeechRecognitionCtor(): (new () => SpeechRecognitionLike) | null {
 }
 
 let speechSynthesisUnlocked = false;
+let cachedBestVoice: SpeechSynthesisVoice | null = null;
+
+function pickBestNaturalWebVoice(): SpeechSynthesisVoice | null {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+  const voices = window.speechSynthesis.getVoices();
+  if (!voices || voices.length === 0) return cachedBestVoice;
+
+  let best: SpeechSynthesisVoice | null = null;
+  let bestScore = -1;
+
+  for (const v of voices) {
+    const lang = (v.lang || '').toLowerCase();
+    const name = (v.name || '').toLowerCase();
+    if (!lang.startsWith('en')) continue;
+
+    let score = 0;
+    if (lang === 'en-in' || lang.startsWith('en-in')) score += 50;
+    else if (lang === 'en-gb') score += 30;
+    else if (lang === 'en-us') score += 25;
+    else score += 10;
+
+    if (name.includes('natural') || name.includes('neural') || name.includes('online')) score += 45;
+    if (name.includes('neerja') || name.includes('prabhat') || name.includes('rishi') || name.includes('isha')) score += 40;
+    if (name.includes('google')) score += 32;
+    if (name.includes('samantha') || name.includes('aria') || name.includes('jenny') || name.includes('enhanced') || name.includes('premium')) score += 28;
+    if (name.includes('espeak') || name.includes('compact') || name.includes('legacy')) score -= 35;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = v;
+    }
+  }
+
+  if (best) cachedBestVoice = best;
+  return best;
+}
+
+if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+  pickBestNaturalWebVoice();
+  window.speechSynthesis.onvoiceschanged = () => {
+    pickBestNaturalWebVoice();
+  };
+}
 
 // Unlock browser speechSynthesis synchronously inside a direct user tap
 export function unlockVoiceSpeech(): void {
+  pickBestNaturalWebVoice();
   if (speechSynthesisUnlocked) return;
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
   try {
@@ -217,8 +262,15 @@ export function VoiceOverlay({
       window.speechSynthesis.resume();
 
       const utter = new SpeechSynthesisUtterance(message);
-      utter.lang = 'en-IN';
-      utter.rate = 0.98;
+      const naturalVoice = pickBestNaturalWebVoice();
+      if (naturalVoice) {
+        utter.voice = naturalVoice;
+        utter.lang = naturalVoice.lang;
+      } else {
+        utter.lang = 'en-IN';
+      }
+      utter.rate = 0.94;
+      utter.pitch = 1.03;
       utter.volume = 1;
 
       let finished = false;
@@ -276,13 +328,14 @@ export function VoiceOverlay({
     stopAll();
     const mySession = sessionIdRef.current;
     const label = name ? toEnglishScript(name) : number;
+    const spokenLabel = name ? label : formatNumberForSpeech(number);
     const callMsg = `Calling ${label}`;
     setPendingResult(null);
     pendingRef.current = null;
     setInterimEnglish('');
     setStatusNote(null);
     setCallingBanner(callMsg);
-    speakThen(callMsg, mySession, 'calling', () => {
+    speakThen(`Calling ${spokenLabel}`, mySession, 'calling', () => {
       setStage('idle');
       setCallingBanner(null);
       onClose();
@@ -454,7 +507,7 @@ export function VoiceOverlay({
           setReplyEnglish(outcome.heardEnglish);
           setPendingResult(null);
           pendingRef.current = null;
-          speakThen('Cancelled.', nextSession, 'speaking_prompt', () => {
+          speakThen('Okay, cancelled.', nextSession, 'speaking_prompt', () => {
             setStage('idle');
             onClose();
           });
@@ -489,6 +542,9 @@ export function VoiceOverlay({
           if (
             lower.includes('who would you like') ||
             lower.includes('would you like to call') ||
+            lower.includes('would you like me to call') ||
+            lower.includes('should i call') ||
+            lower.includes('should i dial') ||
             lower.includes('call this number')
           ) {
             return;
@@ -600,16 +656,21 @@ export function VoiceOverlay({
     pendingRef.current = parsed;
 
     if (parsed.kind === 'no_match') {
-      speakThen('No match found.', expectedSession, 'speaking_prompt', () => {
-        setStage('idle');
-      });
+      speakThen(
+        "Sorry, I couldn't find a matching contact. Please try saying the name again.",
+        expectedSession,
+        'speaking_prompt',
+        () => {
+          setStage('idle');
+        }
+      );
       return;
     }
 
     if (parsed.kind === 'number') {
       const chunks: SpeechChunk[] = [
-        { text: parsed.number, contactIndex: 0 },
-        { text: 'Would you like to call this number?', contactIndex: -1 },
+        { text: formatNumberForSpeech(parsed.number), contactIndex: 0 },
+        { text: 'Should I dial this number?', contactIndex: -1 },
       ];
       speakChunksWithBackgroundListening(
         chunks,
@@ -623,7 +684,7 @@ export function VoiceOverlay({
       const targetName = toEnglishScript(parsed.contacts[0].name);
       const chunks: SpeechChunk[] = [
         { text: targetName, contactIndex: 0 },
-        { text: `Would you like to call ${targetName}?`, contactIndex: -1 },
+        { text: `Should I call ${targetName} now?`, contactIndex: -1 },
       ];
       speakChunksWithBackgroundListening(
         chunks,
@@ -633,11 +694,14 @@ export function VoiceOverlay({
       return;
     }
 
-    // Multiple matches: speak every contact name, then ask who the user wants to call
+    // Multiple matches: speak every contact name naturally ("..., and ..."), then ask who to call
     const nameList = parsed.contacts.map((c) => toEnglishScript(c.name));
     const chunks: SpeechChunk[] = [
-      ...nameList.map((n, idx) => ({ text: n, contactIndex: idx })),
-      { text: 'Who would you like to call?', contactIndex: -1 },
+      ...nameList.map((n, idx) => ({
+        text: idx === nameList.length - 1 ? `and ${n}` : n,
+        contactIndex: idx,
+      })),
+      { text: 'Who would you like me to call?', contactIndex: -1 },
     ];
     speakChunksWithBackgroundListening(
       chunks,
