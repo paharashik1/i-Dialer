@@ -11,6 +11,25 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Extract Android Project
+        run: |
+          npx --yes tsx -e '
+            import fs from "fs";
+            import path from "path";
+            import { ANDROID_PROJECT_FILES } from "./src/androidProject.ts";
+            for (const f of ANDROID_PROJECT_FILES) {
+              const dest = path.join("android-app", f.path);
+              fs.mkdirSync(path.dirname(dest), { recursive: true });
+              fs.writeFileSync(dest, f.content, "utf8");
+            }
+            console.log("Extracted", ANDROID_PROJECT_FILES.length, "Android files");
+          '
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -23,19 +42,11 @@ jobs:
           gradle-version: 8.7
 
       - name: Build Debug APK
-        run: |
-          if [ -f "settings.gradle.kts" ]; then
-            gradle assembleDebug
-          elif [ -f "iDialer/settings.gradle.kts" ]; then
-            cd iDialer && gradle assembleDebug
-          else
-            echo "settings.gradle.kts nahi mila! Files:"
-            find . -maxdepth 3
-            exit 1
-          fi
+        working-directory: android-app
+        run: gradle assembleDebug
 
       - name: Upload iDialer APK
         uses: actions/upload-artifact@v4
         with:
           name: iDialer-APK
-          path: "**/app/build/outputs/apk/debug/app-debug.apk"
+          path: android-app/app/build/outputs/apk/debug/app-debug.apk
