@@ -58,6 +58,9 @@ zipStorePath=wrapper/dists
     id("org.jetbrains.kotlin.android")
 }
 
+val resolvedVersionCode = (System.getenv("IDIALER_VERSION_CODE")?.toIntOrNull() ?: 2).coerceAtLeast(2)
+val resolvedVersionName = System.getenv("IDIALER_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.$resolvedVersionCode"
+
 android {
     namespace = "com.pahar.iosdialer"
     compileSdk = 34
@@ -66,13 +69,36 @@ android {
         applicationId = "com.pahar.iosdialer"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            val keystorePath = System.getenv("IDIALER_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+                ?: rootProject.file("idialer-debug.p12").takeIf { it.exists() }?.absolutePath
+            if (keystorePath != null && file(keystorePath).exists()) {
+                storeFile = file(keystorePath)
+                val customType = System.getenv("IDIALER_STORE_TYPE")?.takeIf { it.isNotBlank() }
+                if (customType != null) {
+                    storeType = customType
+                } else if (keystorePath.endsWith(".p12", ignoreCase = true)) {
+                    storeType = "PKCS12"
+                }
+                storePassword = System.getenv("IDIALER_STORE_PASSWORD")?.takeIf { it.isNotBlank() } ?: "android"
+                keyAlias = System.getenv("IDIALER_KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "androiddebugkey"
+                keyPassword = System.getenv("IDIALER_KEY_PASSWORD")?.takeIf { it.isNotBlank() } ?: "android"
+            }
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
@@ -2826,6 +2852,58 @@ class MainActivity : ComponentActivity() {
 `,
   },
   {
+    path: 'idialer-debug.p12.b64',
+    content: `MIIKfgIBAzCCCjQGCSqGSIb3DQEHAaCCCiUEggohMIIKHTCCBGIGCSqGSIb3DQEHBqCCBFMwggRP
+AgEAMIIESAYJKoZIhvcNAQcBMFcGCSqGSIb3DQEFDTBKMCkGCSqGSIb3DQEFDDAcBAjSV4IygWLb
+swICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEECQczSQDTCE1pkCziYYUIFCAggPgojj4
+BRF5h+F01LCb7XortAzFtKPhjrTMFh+QrAFYpMGiJz8hV3+gXR461N5RGGjhSh3PUiy3TVuD1fFL
+e24WKucHWEYvpyfsYwlGP35iZkcXPBH7vxzGc/j+9o3EB73jszadBzmA7XLuywSGJZ+0E1BJ5FNk
+Nw8vN4DQAT9iqbJ7UkoN0h8cZEjzmu7Uf/4fuUNp1mOLQoFs/AknEjyHFjluEhiVgrreVrtoKYOx
+vQRl5XNkyjK20Dau0drYdSfN9iAHISUDrCUxHBPDBbts1JWyNJY0Wa6f1vXLY7iPkXTLVYte80rb
+7FDVIllmjhzojRc3UkkkmjJ0hP+5sOJNgXgQQbANMhaeVa7pHDdPVCLX8NoEetPHPp+lbSwcHf91
+ReEsxvblGeBCEG6+6WFhtIqyzkgrXYYOFNuwUbKwhIJyHiMYpdx1RCJFHsv54C9LExpOuVuT4Oyh
+YilxEyUhdYDcMJJjZWWXEzF6+hUhWg1ZhxSOdb8DzUDJ66Pw4G9uwUYsPhYJ4cCmiyRdomJf7YVn
+rcHXWjW7WcAirBOcneVLMCdnuhE7/oh8a9iVhF2iEBsN8/tEIHgY3h7x3WL5wVtjyzPKT+CVbNy7
+ZWF5Mgl1fgkJ53eaeurRL9EnwYc8YS1O+kxg3K+dDeJv2Er3Bml0EryCljroqMOD1reGM/EOw4LWU
+SPCTuniABi4C1j7vSi8wPK4RhhO7CXh/tKXqsYKveoWsee/CiGnvqRYOZRSk9ukEcCysgynnEJxr
+NG3mMZFqEhCLpMFpUPUnmEtZm981O2bJu42Ho4hTv8KjTBkJEsEJweNd7l4/w5hu+dV+rCzbV0L4
+V2f5QNP+LChQh9l0UVr6BQu0O2XHPvTEBCm5DAydAytxffSEogA2ejV7CjiWq2JVJm8mUow7fDG8
+P10/ouXC9LXu0snmXa3CofpO6jeNIkaUM51JP1StY4gu2ShjSvD3LGMequdZmQeNl50w0//uHrHjt
+SBXxFDgSI1+he++CY+ex1/fHqLjIqClzhsW5vhUqnxDbOA49kJhsRNoT+YsvwvaFPVM6UyBUrxJI
+5ZL7slRpczXhd7nSKwBGduKdgeL4nGCclh99RSne1rtjKGBL6tdXhRRsS0Z3eaRjApKweTKXoPHI
+4CZ5QavZM5oa29XDGaDi3ZdPkf7wZ7e0p3ORc3cpGXyqjWVKDUa03uBgNtd5iGzIqv6R4lBK2ZL3
+JxZd7cG45niY98irWMLlyWOIFOwgu7XHjxQjubiaOF8PoOAKR+5AibvAjhJXr+eFbjzC6kO/zQj2
+raceXxYGxLB1sPNHXmwInV2SswggWzBgkqhkiG9w0BBwGgggWkBIIFoDCCBZwwggWYBgsqhkiG9w
+0BDAoBAqCCBTEwggUtMFcGCSqGSIb3DQEFDTBKMCkGCSqGSIb3DQEFDDAcBAjYGIjGpWp28QICCA
+AwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEELJ5bnBqWk7/MM0pjyw2xQcEggTQSKgb/6A/6z
+WgQkMY6Tf2f//kcK5CDoQmYZfxnsdMUEyhH33IFvdDIxwMBhF1yNd4z3XIS9hX2CYMlahhW9glbK
+qRWOXidChqZhucpFRT/gqmSNVqjfEQ7gGlAurRRFR2nR3Uzi2tGlgBAzGzSNLCXN220z16zGNPMT
+DAEcol+3POf7wqGkp/pPnsCt1gLwNQ/mwTP1VzD4h1fAOHAZ5dOEXWhLxeijsellm9pjU2G9ZF80
+ELYepM7rnRGCVvIZnBir45kLy4r5z59PqfiE3/XZZPWGCVmQv2ZxsO6wb6jgQVqgV/NVDk+KiuT8
+otL73dLSoWEnq0sbTUv0RsAqqAcHOWpgipvJnT/JJmDAfu/7WTdXYEmVc1OeWYiWR9unf93Irk3r
+eqKdYrSx6/+rbKs9OpBO/mYmI/Ufwk7TWcSoBYJv4lz/HWTlT+kZ/FD5GBIoC8XzmZKXAzV8j33r
+YvFyo1pldKFGFUky/P/gBY2ZyliyUEsNAVeVss3jvEGUTNsUm1+zrOuaPkYaUyC89dEt41l+jCl1
+d2rX2wmOwXFK0Q6bLN3k0Ebigay+VHikWdd8Gowk6+RGG+r2S7gLNL1myMS1/FIKJglMLj9ZmcFg
+f1uTqB5RKW01rEtu+XS9BAb7Rd+rnZ6ux5kIvDVpRVTUhDFh37SarPR5IBoe1wx7ejrGb9h57Ypv
+fh7EmUkOgQB5lZmz9V5bP9S1HEVoCixJ1PAf/zXDDRhhwamftJPGrotTIG5Rv6fDDE5QWeVpeC2v
+KuLxZPKmC81qMuAp9MWURXl0c99GzjQrzsFU4K+UVCSbaPYsKBai0HFSh53P9K1/WxzllS5YywbO
+REMsbXyCrwv5eGdRD+tsRqQ14La+Qii/MRLXmYpwXrR4o53NaxyWB4AbPTCZgnoGwuWYuJKU+LSr
+OMKq3jyAdoXdwxhhcelIXSXP/f/krUGI/s88xbJDq5pBLYAfzUq8/SeMIOJC1D9ql4pl6V8nl6gY
+l5fjoOE0EUV9+J9pU+o5Z7HRIFqkHHQgepyCCcRIEtXMY/64iMqtJp3vfg4jka7/WGegsYraefYm
+jxtBuG6V3N2SRL40lbCIFpYHGnFJzOOHNri1cEgKZ5laMThmBUnO6l+eCcfI0y5z3SOtpA2suK0w
+j7sO4UQXNAHx+mXEerYCUSz88kw4ni82ERr5TG5M610b20UgvbRzUYB1m2qL1ym3XVMNjHASpd1d
+XDKKwYAVPgZf7es72Q7XQ17Vxo+QcuCQT8jQS4rZIbIK3KtwoP49UHsZx7M7iZ000CbiyaFS3pzx
+PuDGfu3PLgB2deAUbsy1dXBiSueB8RJv7qxD19qkcc2OezpcompODlpyz3x0F5YswlbqwNsgZppeL
+Tsrw8m7umn+RsHd24HOAQVWFnP4iTmLDemWjcVcvn2wnfl5uzKjrfRIj4jMj+KgHM0Wr4Z2+cvrj
+8ggPxfYKpOO0C+9aG2IKb0vJe2DjS1Q44P0IGQT03qcEU59al8FqPD9XAh1f6k7RnRqsdIKKxgsN+
+UMPOXyyBoUI+IARk1fVjaD/4oOEUk65uaUBdHUUujI0mD+BX6MYHKTK7Cx/yfAJzWB0PQCkrAqWD
++7Xr9n6fpXbbmYLO1thl13tXhHkCZnxAftkxVDAjBgkqhkiG9w0BCRUxFgQUmOLIYc64VxK9x2CQ
+e4nDS8fwgP8wLQYJKoZIhvcNAQkUMSAeHgBhAG4AZAByAG8AaQBkAGQAZQBiAHUAZwBrAGUAeTBB
+MDEwDQYJYIZIAWUDBAIBBQAEIDKBpSkW8+iOh8duv3iill1WqFpdpD1XbGbWANkDF2zrBAg2gOz6
+svdcdwICCAA=
+`,
+  },
+  {
     path: '.github/workflows/build-apk.yml',
     content: `name: Build iDialer Android APK
 
@@ -2851,7 +2929,27 @@ jobs:
         with:
           gradle-version: 8.7
 
+      - name: Prepare Persistent Signing Key & Version
+        env:
+          KEYSTORE_B64: \${{ secrets.IDIALER_KEYSTORE_BASE64 }}
+          RUN_NUM: \${{ github.run_number }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | tr -d '\\n\\r ' | base64 -d > idialer-signing.keystore
+            echo "IDIALER_KEYSTORE_PATH=$PWD/idialer-signing.keystore" >> "$GITHUB_ENV"
+          elif [ -f "idialer-debug.p12.b64" ]; then
+            tr -d '\\n\\r ' < idialer-debug.p12.b64 | base64 -d > idialer-debug.p12
+            echo "IDIALER_KEYSTORE_PATH=$PWD/idialer-debug.p12" >> "$GITHUB_ENV"
+          fi
+          VERSION_CODE=$((100 + RUN_NUM))
+          echo "IDIALER_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "IDIALER_VERSION_NAME=1.0.$VERSION_CODE" >> "$GITHUB_ENV"
+
       - name: Build Debug APK
+        env:
+          IDIALER_STORE_PASSWORD: \${{ secrets.IDIALER_STORE_PASSWORD }}
+          IDIALER_KEY_ALIAS: \${{ secrets.IDIALER_KEY_ALIAS }}
+          IDIALER_KEY_PASSWORD: \${{ secrets.IDIALER_KEY_PASSWORD }}
         run: gradle assembleDebug
 
       - name: Upload iDialer APK
@@ -2869,6 +2967,10 @@ jobs:
 1. GitHub.com par naya repository banao (naam: iDialer) aur is ZIP ke andar ki sabhi files upload kar do.
 2. Repository me **Actions** tab kholo -> **Build iDialer Android APK** run hoga (ya Run workflow dabao).
 3. 2 minute me **Artifacts** me \`iDialer-APK\` milega -> download karke apne Android phone me install kar lo!
+
+## Direct Update (Bina Uninstall Kiye)
+- Har build me fixed signing certificate (\`idialer-debug.p12\`) aur auto-incrementing \`versionCode\` use hota hai.
+- Ek baar ye signed APK install karne ke baad, har aane wala naya APK seedha **Update** ho jayega (uninstall karne ki zaroorat nahi).
 
 ## Option 2: Android Studio se Run karo
 1. Is folder ko Android Studio me **Open** karo.

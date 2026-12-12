@@ -41,8 +41,28 @@ jobs:
         with:
           gradle-version: 8.7
 
+      - name: Prepare Persistent Signing Key & Version
+        env:
+          KEYSTORE_B64: ${{ secrets.IDIALER_KEYSTORE_BASE64 }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | tr -d '\n\r ' | base64 -d > android-app/idialer-signing.keystore
+            echo "IDIALER_KEYSTORE_PATH=$PWD/android-app/idialer-signing.keystore" >> "$GITHUB_ENV"
+          elif [ -f "android-app/idialer-debug.p12.b64" ]; then
+            tr -d '\n\r ' < android-app/idialer-debug.p12.b64 | base64 -d > android-app/idialer-debug.p12
+            echo "IDIALER_KEYSTORE_PATH=$PWD/android-app/idialer-debug.p12" >> "$GITHUB_ENV"
+          fi
+          VERSION_CODE=$((100 + RUN_NUM))
+          echo "IDIALER_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "IDIALER_VERSION_NAME=1.0.$VERSION_CODE" >> "$GITHUB_ENV"
+
       - name: Build Debug APK
         working-directory: android-app
+        env:
+          IDIALER_STORE_PASSWORD: ${{ secrets.IDIALER_STORE_PASSWORD }}
+          IDIALER_KEY_ALIAS: ${{ secrets.IDIALER_KEY_ALIAS }}
+          IDIALER_KEY_PASSWORD: ${{ secrets.IDIALER_KEY_PASSWORD }}
         run: gradle assembleDebug
 
       - name: Upload iDialer APK
