@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronRight,
   Download,
   FileUp,
   Info,
@@ -17,11 +18,35 @@ import {
 import { playDtmfTone } from '../dtmfAudio';
 import { supportsDeviceContactPicker } from '../phoneActions';
 import {
-  formatRelativeTime,
   transliterateWordToLatin,
   type Contact,
   type RecentCall,
 } from '../voiceCommand';
+
+function formatExactDateTime(dateMillis: number): string {
+  if (!dateMillis) return '';
+  try {
+    return new Intl.DateTimeFormat('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    }).format(new Date(dateMillis));
+  } catch {
+    return new Date(dateMillis).toLocaleString();
+  }
+}
+
+interface MergedRecentGroup {
+  key: string;
+  displayName: string;
+  hasSavedName: boolean;
+  primaryNumber: string;
+  latestCall: RecentCall;
+  calls: RecentCall[];
+}
 
 function sanitizeTelHref(raw: string): string {
   return `tel:${raw.replace(/[^\d+*#]/g, '')}`;
@@ -48,21 +73,59 @@ export function RecentsTab({
 }: RecentsTabProps) {
   const [filter, setFilter] = useState<'all' | 'missed'>('all');
   const [editing, setEditing] = useState(false);
+  const [selectedGroupKey, setSelectedGroupKey] = useState<string | null>(null);
 
   const visible = useMemo(
     () => (filter === 'missed' ? recents.filter((r) => r.type === 'missed') : recents),
     [recents, filter]
   );
 
-  const resolveDisplayName = (item: RecentCall) => {
-    if (item.name?.trim()) return item.name;
-    const tail = item.number.replace(/\D/g, '').slice(-10);
-    if (tail.length >= 7) {
-      const found = contacts.find((c) => c.number.replace(/\D/g, '').endsWith(tail));
-      if (found) return found.name;
+  const mergedGroups = useMemo<MergedRecentGroup[]>(() => {
+    const resolveName = (item: RecentCall): { title: string; hasSavedName: boolean } => {
+      if (item.name?.trim()) return { title: item.name.trim(), hasSavedName: true };
+      const tail = item.number.replace(/\D/g, '').slice(-10);
+      if (tail.length >= 7) {
+        const found = contacts.find((c) => c.number.replace(/\D/g, '').endsWith(tail));
+        if (found?.name?.trim()) return { title: found.name.trim(), hasSavedName: true };
+      }
+      return { title: item.number || 'Unknown', hasSavedName: false };
+    };
+
+    const sorted = [...visible].sort((a, b) => b.dateMillis - a.dateMillis);
+    const map = new Map<string, MergedRecentGroup>();
+
+    for (const item of sorted) {
+      const { title, hasSavedName } = resolveName(item);
+      const digitsTail = item.number.replace(/\D/g, '').slice(-10);
+      const key = hasSavedName
+        ? `name:${title.toLowerCase()}`
+        : `num:${digitsTail.length >= 7 ? digitsTail : item.number.trim() || item.id}`;
+
+      const existing = map.get(key);
+      if (existing) {
+        existing.calls.push(item);
+      } else {
+        map.set(key, {
+          key,
+          displayName: title,
+          hasSavedName,
+          primaryNumber: item.number,
+          latestCall: item,
+          calls: [item],
+        });
+      }
     }
-    return item.number || 'Unknown';
-  };
+
+    return Array.from(map.values());
+  }, [visible, contacts]);
+
+  const selectedGroup = useMemo(
+    () => (selectedGroupKey ? mergedGroups.find((g) => g.key === selectedGroupKey) ?? null : null),
+    [mergedGroups, selectedGroupKey]
+  );
+
+  const renderCallTypeLabel = (type: RecentCall['type']) =>
+    type === 'missed' ? 'Missed' : type === 'incoming' ? 'Incoming' : 'Outgoing';
 
   return (
     <div className="flex h-full flex-col px-4 pt-3">
@@ -107,7 +170,7 @@ export function RecentsTab({
         Recents
       </h1>
 
-      {visible.length === 0 ? (
+      {mergedGroups.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center px-4 pb-20 text-center">
           <div className="w-full max-w-sm rounded-2xl bg-white p-5 dark:bg-[#1C1C1E]">
             <p className="text-base font-semibold text-black dark:text-white">
@@ -129,98 +192,243 @@ export function RecentsTab({
       ) : (
         <div className="flex-1 overflow-y-auto pb-24 lg:pb-8">
           <div className="overflow-hidden rounded-[12px] bg-white dark:bg-[#1C1C1E]">
-            {visible.map((item, idx) => {
-              const isMissed = item.type === 'missed';
-              const title = resolveDisplayName(item);
-              const rowInner = (
-                <>
-                  <span
-                    className={`shrink-0 ${
-                      isMissed ? 'text-[#FF3B30]' : 'text-[#8E8E93]'
-                    }`}
-                    aria-hidden="true"
-                  >
-                    {item.type === 'missed' ? (
-                      <PhoneMissed className="h-4 w-4" />
-                    ) : item.type === 'incoming' ? (
-                      <PhoneIncoming className="h-4 w-4" />
-                    ) : (
-                      <PhoneOutgoing className="h-4 w-4" />
-                    )}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <p
-                      className={`truncate text-[16px] font-medium ${
-                        isMissed ? 'text-[#FF3B30]' : 'text-black dark:text-white'
-                      }`}
-                    >
-                      {title}
-                    </p>
-                    <p
-                      className={`text-[13px] ${
-                        isMissed ? 'text-[#FF3B30]/85' : 'text-[#8E8E93]'
-                      }`}
-                    >
-                      {isMissed ? 'Missed call' : 'mobile'}
-                    </p>
-                  </div>
-                  <span className="shrink-0 font-mono text-[13px] tabular-nums text-[#8E8E93]">
-                    {formatRelativeTime(item.dateMillis)}
-                  </span>
-                </>
-              );
+            {mergedGroups.map((group, idx) => {
+              const latest = group.latestCall;
+              const isMissed = latest.type === 'missed';
+              const callCount = group.calls.length;
+              const callNameArg = group.hasSavedName ? group.displayName : null;
 
               return (
-                <div key={item.id}>
-                  <div className="flex min-h-[60px] items-center">
+                <div key={group.key}>
+                  <div className="flex min-h-[64px] items-center">
                     {editing && (
                       <button
                         type="button"
-                        onClick={() => onDeleteRecent(item.id)}
-                        aria-label={`Delete ${title}`}
+                        onClick={() => {
+                          for (const c of group.calls) onDeleteRecent(c.id);
+                        }}
+                        aria-label={`Delete history for ${group.displayName}`}
                         className="ml-3 flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#FF3B30] hover:bg-[#FF3B30]/10"
                       >
                         <Trash2 className="h-4 w-4" />
                       </button>
                     )}
 
-                    {useRealTelLinks ? (
-                      <a
-                        href={sanitizeTelHref(item.number)}
-                        onClick={() => onCall(item.number, title !== item.number ? title : null)}
-                        className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-left transition-colors duration-150 hover:bg-black/[0.03] active:bg-black/[0.06] dark:hover:bg-white/[0.04] dark:active:bg-white/[0.08]"
+                    {/* Tapping the merged contact row opens full call history */}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedGroupKey(group.key)}
+                      className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-left transition-colors duration-150 hover:bg-black/[0.03] active:bg-black/[0.06] dark:hover:bg-white/[0.04] dark:active:bg-white/[0.08]"
+                    >
+                      <span
+                        className={`shrink-0 ${
+                          isMissed ? 'text-[#FF3B30]' : 'text-[#8E8E93]'
+                        }`}
+                        aria-hidden="true"
                       >
-                        {rowInner}
-                      </a>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => onCall(item.number, title !== item.number ? title : null)}
-                        className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-left transition-colors duration-150 hover:bg-black/[0.03] active:bg-black/[0.06] dark:hover:bg-white/[0.04] dark:active:bg-white/[0.08]"
-                      >
-                        {rowInner}
-                      </button>
-                    )}
+                        {latest.type === 'missed' ? (
+                          <PhoneMissed className="h-4 w-4" />
+                        ) : latest.type === 'incoming' ? (
+                          <PhoneIncoming className="h-4 w-4" />
+                        ) : (
+                          <PhoneOutgoing className="h-4 w-4" />
+                        )}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <p
+                            className={`truncate text-[16px] font-medium ${
+                              isMissed ? 'text-[#FF3B30]' : 'text-black dark:text-white'
+                            }`}
+                          >
+                            {group.displayName}
+                          </p>
+                          {callCount > 1 && (
+                            <span className="shrink-0 text-[13px] font-medium text-[#8E8E93]">
+                              ({callCount})
+                            </span>
+                          )}
+                        </div>
+                        <p
+                          className={`truncate font-mono text-[12px] tabular-nums ${
+                            isMissed ? 'text-[#FF3B30]/85' : 'text-[#8E8E93]'
+                          }`}
+                        >
+                          {renderCallTypeLabel(latest.type)} · {formatExactDateTime(latest.dateMillis)}
+                        </p>
+                      </div>
+                      <ChevronRight className="h-4 w-4 shrink-0 text-[#C7C7CC] dark:text-[#48484A]" />
+                    </button>
 
+                    {/* Direct quick-call button on the right */}
                     {!editing && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onInspectNumber(item.number, title !== item.number ? title : null)
-                        }
-                        aria-label={`Details for ${title}`}
-                        className="mr-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#0A84FF] hover:bg-[#0A84FF]/10"
-                      >
-                        <Info className="h-4 w-4" />
-                      </button>
+                      useRealTelLinks ? (
+                        <a
+                          href={sanitizeTelHref(group.primaryNumber)}
+                          onClick={() => onCall(group.primaryNumber, callNameArg)}
+                          aria-label={`Call ${group.displayName}`}
+                          className="mr-3 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#34C759]/15 text-[#34C759] transition-colors hover:bg-[#34C759]/25"
+                        >
+                          <Phone className="h-4 w-4 fill-current" />
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onCall(group.primaryNumber, callNameArg)}
+                          aria-label={`Call ${group.displayName}`}
+                          className="mr-3 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#34C759]/15 text-[#34C759] transition-colors hover:bg-[#34C759]/25"
+                        >
+                          <Phone className="h-4 w-4 fill-current" />
+                        </button>
+                      )
                     )}
                   </div>
-                  {idx < visible.length - 1 && (
+                  {idx < mergedGroups.length - 1 && (
                     <div className="ml-11 h-px bg-[#E5E5EA] dark:bg-[#2C2C2E]" />
                   )}
                 </div>
               );
             })}
+          </div>
+        </div>
+      )}
+
+      {/* Full Call History Modal for Selected Merged Contact */}
+      {selectedGroup && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-0 sm:items-center sm:p-4"
+          onClick={() => setSelectedGroupKey(null)}
+        >
+          <div
+            className="flex max-h-[82vh] w-full max-w-md flex-col overflow-hidden rounded-t-3xl bg-[#F2F2F7] shadow-2xl sm:rounded-3xl dark:bg-[#1C1C1E]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[#E5E5EA] px-5 py-4 dark:border-[#2C2C2E]">
+              <div className="min-w-0 pr-3">
+                <h2 className="truncate text-lg font-bold text-black dark:text-white">
+                  {selectedGroup.displayName}
+                </h2>
+                <p className="truncate font-mono text-xs text-[#8E8E93]">
+                  {selectedGroup.primaryNumber} · {selectedGroup.calls.length}{' '}
+                  {selectedGroup.calls.length === 1 ? 'call' : 'calls'}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onInspectNumber(
+                      selectedGroup.primaryNumber,
+                      selectedGroup.hasSavedName ? selectedGroup.displayName : null
+                    );
+                    setSelectedGroupKey(null);
+                  }}
+                  aria-label="Contact info"
+                  className="flex h-9 w-9 items-center justify-center rounded-full bg-black/5 text-[#0A84FF] hover:bg-black/10 dark:bg-white/10"
+                >
+                  <Info className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedGroupKey(null)}
+                  aria-label="Close history"
+                  className="flex h-9 w-9 items-center justify-center rounded-full bg-black/5 text-[#636366] hover:bg-black/10 dark:bg-white/10 dark:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-4 py-3">
+              <div className="overflow-hidden rounded-2xl bg-white dark:bg-[#2C2C2E]">
+                {selectedGroup.calls.map((entry, idx) => {
+                  const isMissed = entry.type === 'missed';
+                  return (
+                    <div key={entry.id}>
+                      <div className="flex items-center justify-between gap-3 px-4 py-3">
+                        <div className="flex min-w-0 items-center gap-3">
+                          <span
+                            className={`shrink-0 ${
+                              isMissed ? 'text-[#FF3B30]' : 'text-[#8E8E93]'
+                            }`}
+                          >
+                            {entry.type === 'missed' ? (
+                              <PhoneMissed className="h-4 w-4" />
+                            ) : entry.type === 'incoming' ? (
+                              <PhoneIncoming className="h-4 w-4" />
+                            ) : (
+                              <PhoneOutgoing className="h-4 w-4" />
+                            )}
+                          </span>
+                          <div className="min-w-0">
+                            <p
+                              className={`text-sm font-semibold ${
+                                isMissed ? 'text-[#FF3B30]' : 'text-black dark:text-white'
+                              }`}
+                            >
+                              {renderCallTypeLabel(entry.type)} Call
+                            </p>
+                            <p className="font-mono text-xs tabular-nums text-[#8E8E93]">
+                              {formatExactDateTime(entry.dateMillis)}
+                            </p>
+                            {entry.number && entry.number !== selectedGroup.displayName && (
+                              <p className="font-mono text-[11px] text-[#8E8E93]/80">
+                                {entry.number}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteRecent(entry.id)}
+                          aria-label="Delete call entry"
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#8E8E93] hover:bg-[#FF3B30]/10 hover:text-[#FF3B30]"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      {idx < selectedGroup.calls.length - 1 && (
+                        <div className="ml-11 h-px bg-[#E5E5EA] dark:bg-[#3A3A3C]" />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="border-t border-[#E5E5EA] p-4 dark:border-[#2C2C2E]">
+              {useRealTelLinks ? (
+                <a
+                  href={sanitizeTelHref(selectedGroup.primaryNumber)}
+                  onClick={() => {
+                    onCall(
+                      selectedGroup.primaryNumber,
+                      selectedGroup.hasSavedName ? selectedGroup.displayName : null
+                    );
+                    setSelectedGroupKey(null);
+                  }}
+                  className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[#34C759] py-3 text-sm font-semibold text-white transition-opacity hover:opacity-95"
+                >
+                  <Phone className="h-4 w-4 fill-current" />
+                  Call {selectedGroup.displayName}
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCall(
+                      selectedGroup.primaryNumber,
+                      selectedGroup.hasSavedName ? selectedGroup.displayName : null
+                    );
+                    setSelectedGroupKey(null);
+                  }}
+                  className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[#34C759] py-3 text-sm font-semibold text-white transition-opacity hover:opacity-95"
+                >
+                  <Phone className="h-4 w-4 fill-current" />
+                  Call {selectedGroup.displayName}
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}

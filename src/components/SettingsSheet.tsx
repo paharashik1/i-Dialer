@@ -204,7 +204,7 @@ export function SettingsSheet({
               className="mt-2.5 flex w-full items-center justify-center gap-2 rounded-xl bg-white py-2.5 text-xs font-semibold text-[#0A84FF] transition-colors hover:bg-black/5 dark:bg-[#2C2C2E] dark:hover:bg-white/10"
             >
               <Phone className="h-3.5 w-3.5" />
-              Test Incoming Call (Say &ldquo;Accept&rdquo; / &ldquo;Reject&rdquo;)
+              Test Incoming Call
             </button>
           </div>
 

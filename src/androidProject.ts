@@ -153,7 +153,6 @@ dependencies {
     <uses-permission android:name="android.permission.CALL_PHONE" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.READ_CALL_LOG" />
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
@@ -386,16 +385,20 @@ import android.telecom.TelecomManager
 import android.text.format.DateUtils
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class RecentCall(
     val id: Long,
     val name: String?,
     val number: String,
     val type: Int,
-    val dateMillis: Long
+    val dateMillis: Long,
+    val durationSec: Long = 0L
 ) {
     val isMissed: Boolean
-        get() = type == CallLog.Calls.MISSED_TYPE
+        get() = type == CallLog.Calls.MISSED_TYPE || type == CallLog.Calls.REJECTED_TYPE
 
     val displayTitle: String
         get() = when {
@@ -406,6 +409,30 @@ data class RecentCall(
 
     val subtitle: String
         get() = if (isMissed) "Missed call" else "mobile"
+
+    fun callTypeLabel(): String = when (type) {
+        CallLog.Calls.INCOMING_TYPE -> "Incoming"
+        CallLog.Calls.OUTGOING_TYPE -> "Outgoing"
+        CallLog.Calls.MISSED_TYPE -> "Missed"
+        CallLog.Calls.REJECTED_TYPE -> "Rejected"
+        else -> "Call"
+    }
+
+    fun formattedDateTime(): String {
+        if (dateMillis <= 0L) return ""
+        return try {
+            SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(dateMillis))
+        } catch (_: Exception) {
+            relativeTime()
+        }
+    }
+
+    fun formattedDuration(): String {
+        if (durationSec <= 0L) return ""
+        val mins = durationSec / 60L
+        val secs = durationSec % 60L
+        return if (mins > 0L) "\${mins}m \${secs}s" else "\${secs}s"
+    }
 
     fun relativeTime(): String {
         return DateUtils.getRelativeTimeSpanString(
@@ -436,7 +463,8 @@ fun loadRecentCalls(context: Context): List<RecentCall> {
         CallLog.Calls.CACHED_NAME,
         CallLog.Calls.NUMBER,
         CallLog.Calls.TYPE,
-        CallLog.Calls.DATE
+        CallLog.Calls.DATE,
+        CallLog.Calls.DURATION
     )
 
     try {
@@ -452,13 +480,15 @@ fun loadRecentCalls(context: Context): List<RecentCall> {
             val numIdx = cursor.getColumnIndex(CallLog.Calls.NUMBER)
             val typeIdx = cursor.getColumnIndex(CallLog.Calls.TYPE)
             val dateIdx = cursor.getColumnIndex(CallLog.Calls.DATE)
+            val durIdx = cursor.getColumnIndex(CallLog.Calls.DURATION)
 
-            while (cursor.moveToNext() && results.size < 100) {
+            while (cursor.moveToNext() && results.size < 300) {
                 val id = if (idIdx >= 0) cursor.getLong(idIdx) else results.size.toLong()
                 val cachedName = if (nameIdx >= 0) cursor.getString(nameIdx) else null
                 val number = if (numIdx >= 0) cursor.getString(numIdx).orEmpty() else ""
                 val type = if (typeIdx >= 0) cursor.getInt(typeIdx) else CallLog.Calls.OUTGOING_TYPE
                 val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
+                val duration = if (durIdx >= 0) cursor.getLong(durIdx) else 0L
 
                 results.add(
                     RecentCall(
@@ -466,7 +496,8 @@ fun loadRecentCalls(context: Context): List<RecentCall> {
                         name = cachedName,
                         number = number,
                         type = type,
-                        dateMillis = date
+                        dateMillis = date,
+                        durationSec = duration
                     )
                 )
             }
@@ -825,7 +856,7 @@ private fun normalizedLevenshtein(a: String, b: String): Double {
     return prev[b.length].toDouble() / maxLen.toDouble()
 }
 
-internal fun transliterateWordToLatin(word: String): String {
+private fun transliterateWordToLatin(word: String): String {
     val sb = StringBuilder()
     val len = word.length
     var i = 0
@@ -1592,20 +1623,11 @@ class CallService : InCallService() {
     path: 'app/src/main/java/com/pahar/iosdialer/InCallActivity.kt',
     content: `package com.pahar.iosdialer
 
-import android.Manifest
 import android.app.Activity
-import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.telecom.Call
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -1678,38 +1700,6 @@ private fun callerInitials(name: String): String {
     }
 }
 
-private val INCOMING_ACCEPT_WORDS = setOf(
-    "accept", "accepted", "accepts", "except", "answer", "receive", "pickup",
-    "utha", "uthao", "uthalo", "eksept", "aksept", "aksepta"
-)
-
-private val INCOMING_REJECT_WORDS = setOf(
-    "reject", "rejected", "rejects", "decline", "cancel", "cut", "disconnect",
-    "drop", "hangup", "kaat", "kat", "kaato", "kato", "rijekt", "rijekta"
-)
-
-private fun parseIncomingCallVoiceAction(candidates: List<String>): String? {
-    val rawTokens = mutableListOf<String>()
-    val latinTokens = mutableListOf<String>()
-    for (phrase in candidates) {
-        val cleaned = phrase.lowercase().replace(Regex("[^\\\\p{L}\\\\p{N}\\\\s]"), " ").trim()
-        if (cleaned.isBlank()) continue
-        for (word in cleaned.split(Regex("\\\\s+"))) {
-            if (word.isBlank()) continue
-            rawTokens.add(word)
-            val latin = transliterateWordToLatin(word)
-            if (latin.isNotBlank()) latinTokens.add(latin)
-        }
-    }
-    val allTokens = rawTokens + latinTokens
-    if (allTokens.any { it in INCOMING_REJECT_WORDS }) return "reject"
-    if (allTokens.any { it in INCOMING_ACCEPT_WORDS }) return "accept"
-    val joined = latinTokens.joinToString(" ")
-    if (joined.contains("hang up") || joined.contains("cut call") || joined.contains("call cut")) return "reject"
-    if (joined.contains("pick up") || joined.contains("receive call") || joined.contains("accept call")) return "accept"
-    return null
-}
-
 class InCallActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -1748,126 +1738,6 @@ private fun InCallScreen(onFinish: () -> Unit) {
     var dtmfTyped by remember { mutableStateOf("") }
     var showAddCallOverlay by remember { mutableStateOf(false) }
     var addCallTab by remember { mutableIntStateOf(0) } // 0 = Contacts, 1 = Keypad
-
-    val hasMicPermission = remember(context, tick) {
-        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-    }
-    val hasSpeechRecognizer = remember(context) {
-        SpeechRecognizer.isRecognitionAvailable(context)
-    }
-    var voiceAnswerEnabled by remember(primaryCall) { mutableStateOf(true) }
-    var voiceAnswerHint by remember(primaryCall) { mutableStateOf("Say \\"Accept\\" or \\"Reject\\"") }
-
-    // Hands-free incoming call voice command ("accept" / "reject")
-    // Runs only while the incoming call is ringing (never during an active call)
-    DisposableEffect(primaryCall, primaryState, voiceAnswerEnabled, hasMicPermission, hasSpeechRecognizer) {
-        if (primaryState != Call.STATE_RINGING || primaryCall == null || !voiceAnswerEnabled || !hasMicPermission || !hasSpeechRecognizer) {
-            onDispose { }
-        } else {
-            val handler = Handler(Looper.getMainLooper())
-            var disposed = false
-            var actionTaken = false
-            var recognizer: SpeechRecognizer? = null
-
-            fun destroyRecognizer() {
-                try { recognizer?.cancel() } catch (_: Exception) {}
-                try { recognizer?.destroy() } catch (_: Exception) {}
-                recognizer = null
-            }
-
-            fun buildRecognizerIntent(): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-            }
-
-            lateinit var restartRunnable: Runnable
-
-            fun handleSpokenCandidates(candidates: List<String>) {
-                if (disposed || actionTaken) return
-                val action = parseIncomingCallVoiceAction(candidates) ?: return
-                actionTaken = true
-                handler.removeCallbacks(restartRunnable)
-                // Release microphone cleanly BEFORE answering so cellular audio has the mic
-                destroyRecognizer()
-                if (action == "accept") {
-                    voiceAnswerHint = "Accepting call\\u2026"
-                    handler.postDelayed({
-                        CallHolder.answerCall(primaryCall)
-                    }, 120L)
-                } else {
-                    voiceAnswerHint = "Rejecting call\\u2026"
-                    CallHolder.rejectCall(primaryCall)
-                }
-            }
-
-            fun startListening() {
-                if (disposed || actionTaken) return
-                if (CallHolder.readCallState(primaryCall) != Call.STATE_RINGING) return
-                try {
-                    if (recognizer == null) {
-                        val sr = SpeechRecognizer.createSpeechRecognizer(context)
-                        sr.setRecognitionListener(object : RecognitionListener {
-                            override fun onReadyForSpeech(params: Bundle?) {
-                                if (!disposed && !actionTaken) {
-                                    voiceAnswerHint = "Listening\\u2026 Say \\"Accept\\" or \\"Reject\\""
-                                }
-                            }
-                            override fun onBeginningOfSpeech() {}
-                            override fun onRmsChanged(rmsdB: Float) {}
-                            override fun onBufferReceived(buffer: ByteArray?) {}
-                            override fun onEndOfSpeech() {}
-                            override fun onError(error: Int) {
-                                if (disposed || actionTaken) return
-                                if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                                    destroyRecognizer()
-                                    voiceAnswerHint = "Allow Microphone for Voice Answer"
-                                    return
-                                }
-                                if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_CLIENT) {
-                                    destroyRecognizer()
-                                }
-                                handler.removeCallbacks(restartRunnable)
-                                handler.postDelayed(restartRunnable, 500L)
-                            }
-                            override fun onResults(results: Bundle?) {
-                                val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                                handleSpokenCandidates(list)
-                                if (!disposed && !actionTaken) {
-                                    handler.removeCallbacks(restartRunnable)
-                                    handler.postDelayed(restartRunnable, 450L)
-                                }
-                            }
-                            override fun onPartialResults(partialResults: Bundle?) {
-                                val list = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                                handleSpokenCandidates(list)
-                            }
-                            override fun onEvent(eventType: Int, params: Bundle?) {}
-                        })
-                        recognizer = sr
-                    }
-                    voiceAnswerHint = "Listening\\u2026 Say \\"Accept\\" or \\"Reject\\""
-                    recognizer?.startListening(buildRecognizerIntent())
-                } catch (_: Exception) {
-                    destroyRecognizer()
-                    if (!disposed && !actionTaken) {
-                        handler.postDelayed(restartRunnable, 700L)
-                    }
-                }
-            }
-
-            restartRunnable = Runnable { startListening() }
-            handler.postDelayed(restartRunnable, 350L)
-
-            onDispose {
-                disposed = true
-                handler.removeCallbacksAndMessages(null)
-                destroyRecognizer()
-            }
-        }
-    }
 
     val rawNumber = primaryCall?.details?.handle?.schemeSpecificPart.orEmpty()
     var displayName by remember(rawNumber) { mutableStateOf(rawNumber.ifBlank { "Unknown" }) }
@@ -2098,78 +1968,31 @@ private fun InCallScreen(onFinish: () -> Unit) {
                     }
                 }
             } else if (primaryState == Call.STATE_RINGING) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 36.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 36.dp, start = 20.dp, end = 20.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    if (hasSpeechRecognizer) {
-                        val chipText = when {
-                            !hasMicPermission -> "Allow Microphone for Voice Answer"
-                            voiceAnswerEnabled -> voiceAnswerHint
-                            else -> "Voice Answer Paused \\u00B7 Tap to resume"
-                        }
-                        Surface(
-                            color = Color.White.copy(alpha = if (hasMicPermission && voiceAnswerEnabled) 0.16f else 0.10f),
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier
-                                .padding(bottom = 22.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable(enabled = hasMicPermission) {
-                                    voiceAnswerEnabled = !voiceAnswerEnabled
-                                }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box(
+                            modifier = Modifier.size(80.dp).clip(CircleShape).background(IosRed)
+                                .clickable { CallHolder.rejectCall(primaryCall) },
+                            contentAlignment = Alignment.Center
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                MicCanvasIcon(
-                                    tint = if (hasMicPermission && voiceAnswerEnabled) IosGreen else Color.White.copy(alpha = 0.65f),
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = chipText,
-                                    color = Color.White.copy(alpha = 0.92f),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                            Icon(Icons.Filled.Call, "Decline", tint = Color.White, modifier = Modifier.size(34.dp).rotate(135f))
                         }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text("Decline", color = Color.White, fontSize = 15.sp)
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Box(
-                                modifier = Modifier.size(80.dp).clip(CircleShape).background(IosRed)
-                                    .clickable {
-                                        voiceAnswerEnabled = false
-                                        CallHolder.rejectCall(primaryCall)
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(Icons.Filled.Call, "Decline", tint = Color.White, modifier = Modifier.size(34.dp).rotate(135f))
-                            }
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Text("Decline", color = Color.White, fontSize = 15.sp)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box(
+                            modifier = Modifier.size(80.dp).clip(CircleShape).background(IosGreen)
+                                .clickable { CallHolder.answerCall(primaryCall) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Filled.Call, "Accept", tint = Color.White, modifier = Modifier.size(34.dp))
                         }
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Box(
-                                modifier = Modifier.size(80.dp).clip(CircleShape).background(IosGreen)
-                                    .clickable {
-                                        voiceAnswerEnabled = false
-                                        CallHolder.answerCall(primaryCall)
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(Icons.Filled.Call, "Accept", tint = Color.White, modifier = Modifier.size(34.dp))
-                            }
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Text("Accept", color = Color.White, fontSize = 15.sp)
-                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text("Accept", color = Color.White, fontSize = 15.sp)
                     }
                 }
             } else if (showDtmfKeypad) {
@@ -2730,7 +2553,7 @@ fun IDialerApp(
                     }
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         when (selectedTab) {
-                            0 -> RecentsScreen(recents = recents, onCallClick = onPlaceCall)
+                            0 -> RecentsScreen(recents = recents, contacts = contacts, onCallClick = onPlaceCall)
                             1 -> ContactsScreen(contacts = contacts, onCallClick = onPlaceCall)
                             else -> KeypadScreen(
                                 number = dialNumber,
@@ -3032,34 +2855,301 @@ private fun PermissionNeededScreen(
     }
 }
 
+private data class MergedRecentGroup(
+    val key: String,
+    val displayName: String,
+    val primaryNumber: String,
+    val latestCall: RecentCall,
+    val calls: List<RecentCall>
+)
+
 @Composable
-private fun RecentsScreen(recents: List<RecentCall>, onCallClick: (String) -> Unit) {
+private fun RecentsScreen(
+    recents: List<RecentCall>,
+    contacts: List<Contact>,
+    onCallClick: (String) -> Unit
+) {
     val darkTheme = isSystemInDarkTheme()
     val cardColor = if (darkTheme) IosDarkCard else Color.White
+    val sheetBg = if (darkTheme) Color(0xFF1C1C1E) else IosLightBg
+    val innerCardBg = if (darkTheme) Color(0xFF2C2C2E) else Color.White
     val primaryText = if (darkTheme) Color.White else Color.Black
     val dividerColor = if (darkTheme) Color(0xFF2C2C2E) else Color(0xFFE5E5EA)
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-        Text("Recents", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = primaryText, modifier = Modifier.padding(top = 18.dp, bottom = 12.dp))
-        if (recents.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Koi recent call nahi hai", color = IosSecondaryText, fontSize = 16.sp) }
-        } else {
-            LazyColumn(contentPadding = PaddingValues(bottom = 96.dp)) {
-                itemsIndexed(recents, key = { idx, item -> "\${item.id}_\$idx" }) { index, item ->
-                    Surface(color = cardColor, shape = groupedItemShape(index, recents.size), modifier = Modifier.fillMaxWidth()) {
-                        Column {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().clickable { if (item.number.isNotBlank()) onCallClick(item.number) }.padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(item.displayTitle, color = if (item.isMissed) IosRed else primaryText, fontSize = 17.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(item.subtitle, color = if (item.isMissed) IosRed.copy(alpha = 0.85f) else IosSecondaryText, fontSize = 14.sp)
+    val filterTrackBg = if (darkTheme) Color(0xFF1C1C1E) else Color(0xFFE5E5EA)
+    val filterActiveBg = if (darkTheme) Color(0xFF3A3A3C) else Color.White
+
+    var showMissedOnly by remember { mutableStateOf(false) }
+    var selectedGroupKey by remember { mutableStateOf<String?>(null) }
+
+    val contactNameByTail = remember(contacts) {
+        val map = HashMap<String, String>()
+        for (c in contacts) {
+            val tail = c.number.filter { it.isDigit() }.takeLast(10)
+            if (tail.length >= 7 && c.name.isNotBlank() && !map.containsKey(tail)) {
+                map[tail] = c.name.trim()
+            }
+        }
+        map
+    }
+
+    val mergedGroups = remember(recents, contactNameByTail, showMissedOnly) {
+        val filtered = if (showMissedOnly) recents.filter { it.isMissed } else recents
+        val map = LinkedHashMap<String, MutableList<RecentCall>>()
+        val names = HashMap<String, String>()
+        val numbers = HashMap<String, String>()
+
+        for (item in filtered) {
+            val tail = item.number.filter { it.isDigit() }.takeLast(10)
+            val savedName = item.name?.trim()?.takeIf { it.isNotBlank() }
+                ?: if (tail.length >= 7) contactNameByTail[tail] else null
+            val display = savedName ?: item.number.ifBlank { "Unknown" }
+            val key = if (savedName != null) {
+                "name:\${savedName.lowercase()}"
+            } else {
+                "num:\${if (tail.length >= 7) tail else item.number.trim().ifBlank { item.id.toString() }}"
+            }
+            val bucket = map.getOrPut(key) { mutableListOf() }
+            bucket.add(item)
+            if (!names.containsKey(key)) names[key] = display
+            if (!numbers.containsKey(key) && item.number.isNotBlank()) numbers[key] = item.number
+        }
+
+        map.entries.map { (key, list) ->
+            val sorted = list.sortedByDescending { it.dateMillis }
+            MergedRecentGroup(
+                key = key,
+                displayName = names[key] ?: sorted.first().displayTitle,
+                primaryNumber = numbers[key] ?: sorted.first().number,
+                latestCall = sorted.first(),
+                calls = sorted
+            )
+        }
+    }
+
+    val selectedGroup = remember(mergedGroups, selectedGroupKey) {
+        selectedGroupKey?.let { key -> mergedGroups.firstOrNull { it.key == key } }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Start
+            ) {
+                Surface(color = filterTrackBg, shape = RoundedCornerShape(8.dp)) {
+                    Row(modifier = Modifier.padding(2.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (!showMissedOnly) filterActiveBg else Color.Transparent)
+                                .clickable { showMissedOnly = false }
+                                .padding(horizontal = 14.dp, vertical = 5.dp)
+                        ) {
+                            Text("All", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (!showMissedOnly) primaryText else IosSecondaryText)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (showMissedOnly) filterActiveBg else Color.Transparent)
+                                .clickable { showMissedOnly = true }
+                                .padding(horizontal = 14.dp, vertical = 5.dp)
+                        ) {
+                            Text("Missed", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (showMissedOnly) primaryText else IosSecondaryText)
+                        }
+                    }
+                }
+            }
+            Text("Recents", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = primaryText, modifier = Modifier.padding(top = 4.dp, bottom = 12.dp))
+
+            if (mergedGroups.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = if (showMissedOnly) "Koi missed call nahi hai" else "Koi recent call nahi hai",
+                        color = IosSecondaryText,
+                        fontSize = 16.sp
+                    )
+                }
+            } else {
+                LazyColumn(contentPadding = PaddingValues(bottom = 96.dp)) {
+                    itemsIndexed(mergedGroups, key = { _, g -> g.key }) { index, group ->
+                        val latest = group.latestCall
+                        Surface(color = cardColor, shape = groupedItemShape(index, mergedGroups.size), modifier = Modifier.fillMaxWidth()) {
+                            Column {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { selectedGroupKey = group.key }
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = group.displayName,
+                                                color = if (latest.isMissed) IosRed else primaryText,
+                                                fontSize = 17.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (group.calls.size > 1) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = "(\${group.calls.size})",
+                                                    color = IosSecondaryText,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.height(3.dp))
+                                        Text(
+                                            text = "\${latest.callTypeLabel()} \\u00B7 \${latest.formattedDateTime()}",
+                                            color = if (latest.isMissed) IosRed.copy(alpha = 0.85f) else IosSecondaryText,
+                                            fontSize = 13.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    if (group.primaryNumber.isNotBlank()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .clip(CircleShape)
+                                                .background(IosGreen.copy(alpha = 0.16f))
+                                                .clickable { onCallClick(group.primaryNumber) },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(Icons.Filled.Call, "Call", tint = IosGreen, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
                                 }
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Text(item.relativeTime(), color = IosSecondaryText, fontSize = 14.sp)
+                                if (index < mergedGroups.lastIndex) {
+                                    HorizontalDivider(color = dividerColor, thickness = 0.5.dp, modifier = Modifier.padding(start = 16.dp))
+                                }
                             }
-                            if (index < recents.lastIndex) HorizontalDivider(color = dividerColor, thickness = 0.5.dp, modifier = Modifier.padding(start = 16.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Full Call History Sheet for the tapped merged contact
+        if (selectedGroup != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.52f))
+                    .clickable { selectedGroupKey = null },
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                Surface(
+                    color = sheetBg,
+                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .fillMaxHeight(0.76f)
+                        .clickable(enabled = false) { }
+                ) {
+                    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 18.dp, vertical = 16.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = selectedGroup.displayName,
+                                    color = primaryText,
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val countWord = if (selectedGroup.calls.size == 1) "call" else "calls"
+                                val metaLine = if (selectedGroup.primaryNumber.isNotBlank() && selectedGroup.primaryNumber != selectedGroup.displayName) {
+                                    "\${selectedGroup.primaryNumber} \\u00B7 \${selectedGroup.calls.size} \$countWord"
+                                } else {
+                                    "\${selectedGroup.calls.size} \$countWord"
+                                }
+                                Text(metaLine, color = IosSecondaryText, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            IconButton(onClick = { selectedGroupKey = null }) {
+                                Icon(Icons.Filled.Clear, "Close", tint = IosSecondaryText)
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        LazyColumn(
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            contentPadding = PaddingValues(bottom = 12.dp)
+                        ) {
+                            itemsIndexed(selectedGroup.calls, key = { idx, c -> "\${c.id}_\$idx" }) { idx, entry ->
+                                Surface(
+                                    color = innerCardBg,
+                                    shape = groupedItemShape(idx, selectedGroup.calls.size),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "\${entry.callTypeLabel()} Call",
+                                                    color = if (entry.isMissed) IosRed else primaryText,
+                                                    fontSize = 15.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                                Spacer(modifier = Modifier.height(2.dp))
+                                                Text(
+                                                    text = entry.formattedDateTime(),
+                                                    color = IosSecondaryText,
+                                                    fontSize = 13.sp
+                                                )
+                                                if (entry.number.isNotBlank() && entry.number != selectedGroup.displayName) {
+                                                    Text(
+                                                        text = entry.number,
+                                                        color = IosSecondaryText.copy(alpha = 0.8f),
+                                                        fontSize = 12.sp
+                                                    )
+                                                }
+                                            }
+                                            val dur = entry.formattedDuration()
+                                            if (dur.isNotBlank()) {
+                                                Text(dur, color = IosSecondaryText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                            }
+                                        }
+                                        if (idx < selectedGroup.calls.lastIndex) {
+                                            HorizontalDivider(color = dividerColor, thickness = 0.5.dp, modifier = Modifier.padding(start = 14.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (selectedGroup.primaryNumber.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Button(
+                                onClick = {
+                                    val num = selectedGroup.primaryNumber
+                                    selectedGroupKey = null
+                                    onCallClick(num)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = IosGreen),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth().height(50.dp)
+                            ) {
+                                Icon(Icons.Filled.Call, "Call", tint = Color.White, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Call \${selectedGroup.displayName}", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                         }
                     }
                 }
@@ -3515,7 +3605,6 @@ class MainActivity : ComponentActivity() {
             add(Manifest.permission.CALL_PHONE)
             add(Manifest.permission.READ_CONTACTS)
             add(Manifest.permission.READ_CALL_LOG)
-            add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
@@ -3523,7 +3612,7 @@ class MainActivity : ComponentActivity() {
 
     private var hasAllPermissions by mutableStateOf(false)
     private var isDefaultDialer by mutableStateOf(false)
-    private var selectedTab by mutableIntStateOf(0)
+    private var selectedTab by mutableIntStateOf(2)
     private var dialNumber by mutableStateOf("")
     private var recentsList by mutableStateOf<List<RecentCall>>(emptyList())
     private var contactsList by mutableStateOf<List<Contact>>(emptyList())
@@ -3602,21 +3691,12 @@ class MainActivity : ComponentActivity() {
             requestDefaultDialerRole(force = false)
         } else if (!hasAllPermissions) {
             permissionLauncher.launch(requestPermissionsList)
-        } else if (!optionalPermsPromptShown) {
-            val missingOptional = buildList {
-                if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                    add(Manifest.permission.RECORD_AUDIO)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                ) {
-                    add(Manifest.permission.POST_NOTIFICATIONS)
-                }
-            }
-            if (missingOptional.isNotEmpty()) {
-                optionalPermsPromptShown = true
-                permissionLauncher.launch(missingOptional.toTypedArray())
-            }
+        } else if (!optionalPermsPromptShown &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            optionalPermsPromptShown = true
+            permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
         }
 
         setContent {
