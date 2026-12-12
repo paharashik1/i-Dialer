@@ -372,6 +372,172 @@ export function parseVoiceCommand(
   return { kind: 'matches', contacts: topContacts, spokenText: primarySpoken };
 }
 
+const COMMON_HINDI_TO_ENGLISH: Record<string, string> = {
+  कॉल: 'call',
+  काल: 'call',
+  फोन: 'phone',
+  फ़ोन: 'phone',
+  डायल: 'dial',
+  करो: 'karo',
+  कर: 'kar',
+  करदो: 'kardo',
+  लगाओ: 'lagao',
+  लगा: 'laga',
+  को: 'ko',
+  मुझे: 'mujhe',
+  नंबर: 'number',
+  हाँ: 'haan',
+  हां: 'haan',
+  हा: 'haa',
+  नहीं: 'nahi',
+  ना: 'naa',
+  जी: 'ji',
+  कैंसल: 'cancel',
+  एक: 'ek',
+  दो: 'do',
+  तीन: 'teen',
+  चार: 'char',
+  पहला: 'pehla',
+  दूसरा: 'doosra',
+  तीसरा: 'teesra',
+  चौथा: 'chautha',
+  भाई: 'bhai',
+  पापा: 'papa',
+  मम्मी: 'mummy',
+};
+
+// Converts Hindi/Devanagari speech or names into clean English (Roman) script
+export function toEnglishScript(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+
+  const convertedWords = trimmed.split(/\s+/).map((rawWord) => {
+    const mapped = COMMON_HINDI_TO_ENGLISH[rawWord];
+    if (mapped) return mapped;
+
+    // Convert Devanagari digits to ASCII digits
+    let digitConverted = '';
+    let allDigits = true;
+    for (let i = 0; i < rawWord.length; i++) {
+      const ch = rawWord[i];
+      if (ch === '+' && i === 0) {
+        digitConverted += '+';
+        continue;
+      }
+      const val = numericDigitValue(ch);
+      if (val >= 0) {
+        digitConverted += String(val);
+      } else {
+        allDigits = false;
+        break;
+      }
+    }
+    if (allDigits && digitConverted.length > 0) return digitConverted;
+
+    // If word already has only ASCII letters/symbols, keep its casing
+    if (/^[\x20-\x7E]+$/.test(rawWord)) {
+      return rawWord;
+    }
+
+    const latin = transliterateWordToLatin(rawWord);
+    if (!latin) return '';
+    return latin.charAt(0).toUpperCase() + latin.slice(1);
+  });
+
+  const joined = convertedWords.filter(Boolean).join(' ');
+  if (!joined) return '';
+  return joined.charAt(0).toUpperCase() + joined.slice(1);
+}
+
+export type VoiceConfirmOutcome =
+  | { kind: 'call'; number: string; name: string | null; heardEnglish: string }
+  | { kind: 'cancel'; heardEnglish: string }
+  | { kind: 'unclear'; heardEnglish: string };
+
+const YES_WORDS = new Set([
+  'yes', 'yeah', 'yep', 'haan', 'han', 'ha', 'haa', 'ji', 'ok', 'okay',
+  'karo', 'kardo', 'call', 'lagao', 'laga', 'confirm', 'sure', 'bilkul',
+  'हाँ', 'हां', 'हा', 'जी', 'करो', 'करदो', 'लगाओ', 'कॉल',
+]);
+
+const NO_WORDS = new Set([
+  'no', 'nope', 'na', 'naa', 'nahi', 'nahin', 'cancel', 'mat', 'stop', 'band', 'ruko',
+  'नहीं', 'ना', 'मत', 'कैंसल', 'रुक', 'बंद',
+]);
+
+const CHOICE_MAP: Array<{ index: number; words: Set<string> }> = [
+  { index: 0, words: new Set(['1', 'one', 'first', '1st', 'ek', 'pehla', 'pehli', 'pehle', '१', 'एक', 'पहला', 'पहली']) },
+  { index: 1, words: new Set(['2', 'two', 'second', '2nd', 'do', 'dusra', 'doosra', 'dusri', '२', 'दो', 'दूसरा', 'दूसरी']) },
+  { index: 2, words: new Set(['3', 'three', 'third', '3rd', 'teen', 'tisra', 'teesra', 'tisri', '३', 'तीन', 'तीसरा', 'तीसरी']) },
+  { index: 3, words: new Set(['4', 'four', 'fourth', '4th', 'char', 'chaar', 'chautha', 'chauthi', '४', 'चार', 'चौथा', 'चौथी']) },
+];
+
+export function parseVoiceConfirmation(
+  alternatives: string[],
+  pending: VoiceResult
+): VoiceConfirmOutcome {
+  const cleanAlts = alternatives.map((s) => s.trim()).filter(Boolean);
+  const heardEnglish = toEnglishScript(cleanAlts[0] ?? '');
+
+  if (cleanAlts.length === 0) {
+    return { kind: 'unclear', heardEnglish: '' };
+  }
+
+  const allTokens = cleanAlts.flatMap((alt) =>
+    alt
+      .split(WORD_SPLIT_REGEX)
+      .map((t) => t.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const latinTokens = allTokens.map((t) => transliterateWordToLatin(t));
+
+  // Cancel check first so "nahi call karo" never calls
+  if (allTokens.some((t) => NO_WORDS.has(t)) || latinTokens.some((t) => NO_WORDS.has(t))) {
+    return { kind: 'cancel', heardEnglish };
+  }
+
+  if (pending.kind === 'number') {
+    if (allTokens.some((t) => YES_WORDS.has(t)) || latinTokens.some((t) => YES_WORDS.has(t))) {
+      return { kind: 'call', number: pending.number, name: null, heardEnglish };
+    }
+    return { kind: 'unclear', heardEnglish };
+  }
+
+  if (pending.kind === 'matches' && pending.contacts.length === 1) {
+    const only = pending.contacts[0];
+    if (allTokens.some((t) => YES_WORDS.has(t)) || latinTokens.some((t) => YES_WORDS.has(t))) {
+      return { kind: 'call', number: only.number, name: only.name, heardEnglish };
+    }
+    const nameMatch = parseVoiceCommand(cleanAlts, [only]);
+    if (nameMatch.kind === 'matches' && nameMatch.contacts.length === 1) {
+      return { kind: 'call', number: only.number, name: only.name, heardEnglish };
+    }
+    return { kind: 'unclear', heardEnglish };
+  }
+
+  if (pending.kind === 'matches' && pending.contacts.length > 1) {
+    // 1) Check spoken choice number (1, 2, 3, 4 / ek, do, pehla, doosra)
+    for (const entry of CHOICE_MAP) {
+      if (
+        entry.index < pending.contacts.length &&
+        (allTokens.some((t) => entry.words.has(t)) || latinTokens.some((t) => entry.words.has(t)))
+      ) {
+        const chosen = pending.contacts[entry.index];
+        return { kind: 'call', number: chosen.number, name: chosen.name, heardEnglish };
+      }
+    }
+
+    // 2) Check spoken name / surname against the candidate list
+    const narrowed = parseVoiceCommand(cleanAlts, pending.contacts);
+    if (narrowed.kind === 'matches' && narrowed.contacts.length === 1) {
+      const chosen = narrowed.contacts[0];
+      return { kind: 'call', number: chosen.number, name: chosen.name, heardEnglish };
+    }
+  }
+
+  return { kind: 'unclear', heardEnglish };
+}
+
 export function formatRelativeTime(dateMillis: number): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - dateMillis) / 1000));
   if (diffSec < 60) return 'Just now';

@@ -125,6 +125,9 @@ dependencies {
         <intent>
             <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
     </queries>
 
     <application
@@ -643,6 +646,131 @@ private fun transliterateWordToLatin(word: String): String {
     }
     return sb.toString()
 }
+
+private val COMMON_HINDI_TO_ENGLISH = mapOf(
+    "कॉल" to "call", "काल" to "call", "फोन" to "phone", "फ़ोन" to "phone",
+    "डायल" to "dial", "करो" to "karo", "कर" to "kar", "करदो" to "kardo",
+    "लगाओ" to "lagao", "लगा" to "laga", "को" to "ko", "मुझे" to "mujhe",
+    "नंबर" to "number", "हाँ" to "haan", "हां" to "haan", "हा" to "haa",
+    "नहीं" to "nahi", "ना" to "naa", "जी" to "ji", "कैंसल" to "cancel",
+    "एक" to "ek", "दो" to "do", "तीन" to "teen", "चार" to "char",
+    "पहला" to "pehla", "दूसरा" to "doosra", "तीसरा" to "teesra", "चौथा" to "chautha",
+    "भाई" to "bhai", "पापा" to "papa", "मम्मी" to "mummy"
+)
+
+fun toEnglishScript(text: String): String {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return ""
+
+    val converted = trimmed.split(Regex("\\\\s+")).mapNotNull { rawWord ->
+        val mapped = COMMON_HINDI_TO_ENGLISH[rawWord]
+        if (mapped != null) return@mapNotNull mapped
+
+        val digitSb = StringBuilder()
+        var allDigits = true
+        for (i in rawWord.indices) {
+            val ch = rawWord[i]
+            if (ch == '+' && i == 0) {
+                digitSb.append('+')
+                continue
+            }
+            if (Character.isDigit(ch)) {
+                val v = Character.getNumericValue(ch)
+                if (v in 0..9) digitSb.append(v) else { allDigits = false; break }
+            } else {
+                allDigits = false
+                break
+            }
+        }
+        if (allDigits && digitSb.isNotEmpty()) return@mapNotNull digitSb.toString()
+
+        if (rawWord.all { it.code in 0x20..0x7E }) {
+            return@mapNotNull rawWord
+        }
+
+        val latin = transliterateWordToLatin(rawWord)
+        if (latin.isEmpty()) null else latin.replaceFirstChar { it.uppercaseChar() }
+    }
+
+    val joined = converted.joinToString(" ")
+    return if (joined.isEmpty()) "" else joined.replaceFirstChar { it.uppercaseChar() }
+}
+
+sealed class VoiceConfirmOutcome {
+    data class Call(val number: String, val name: String?, val heardEnglish: String) : VoiceConfirmOutcome()
+    data class Cancel(val heardEnglish: String) : VoiceConfirmOutcome()
+    data class Unclear(val heardEnglish: String) : VoiceConfirmOutcome()
+}
+
+private val YES_WORDS = setOf(
+    "yes", "yeah", "yep", "haan", "han", "ha", "haa", "ji", "ok", "okay",
+    "karo", "kardo", "call", "lagao", "laga", "confirm", "sure", "bilkul",
+    "हाँ", "हां", "हा", "जी", "करो", "करदो", "लगाओ", "कॉल"
+)
+
+private val NO_WORDS = setOf(
+    "no", "nope", "na", "naa", "nahi", "nahin", "cancel", "mat", "stop", "band", "ruko",
+    "नहीं", "ना", "मत", "कैंसल", "रुक", "बंद"
+)
+
+private val CHOICE_WORD_GROUPS = listOf(
+    0 to setOf("1", "one", "first", "1st", "ek", "pehla", "pehli", "pehle", "१", "एक", "पहला", "पहली"),
+    1 to setOf("2", "two", "second", "2nd", "do", "dusra", "doosra", "dusri", "२", "दो", "दूसरा", "दूसरी"),
+    2 to setOf("3", "three", "third", "3rd", "teen", "tisra", "teesra", "tisri", "३", "तीन", "तीसरा", "तीसरी"),
+    3 to setOf("4", "four", "fourth", "4th", "char", "chaar", "chautha", "chauthi", "४", "चार", "चौथा", "चौथी")
+)
+
+fun parseVoiceConfirmation(alternatives: List<String>, pending: VoiceResult): VoiceConfirmOutcome {
+    val cleanAlts = alternatives.map { it.trim() }.filter { it.isNotEmpty() }
+    val heardEnglish = toEnglishScript(cleanAlts.firstOrNull().orEmpty())
+    if (cleanAlts.isEmpty()) return VoiceConfirmOutcome.Unclear("")
+
+    val allTokens = cleanAlts.flatMap { alt ->
+        alt.split(WORD_SPLIT_REGEX).map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+    }
+    val latinTokens = allTokens.map { transliterateWordToLatin(it) }
+
+    if (allTokens.any { it in NO_WORDS } || latinTokens.any { it in NO_WORDS }) {
+        return VoiceConfirmOutcome.Cancel(heardEnglish)
+    }
+
+    when (pending) {
+        is VoiceResult.Number -> {
+            if (allTokens.any { it in YES_WORDS } || latinTokens.any { it in YES_WORDS }) {
+                return VoiceConfirmOutcome.Call(pending.number, null, heardEnglish)
+            }
+        }
+        is VoiceResult.Matches -> {
+            if (pending.contacts.size == 1) {
+                val only = pending.contacts.first()
+                if (allTokens.any { it in YES_WORDS } || latinTokens.any { it in YES_WORDS }) {
+                    return VoiceConfirmOutcome.Call(only.number, only.name, heardEnglish)
+                }
+                val match = parseVoiceCommand(cleanAlts, listOf(only))
+                if (match is VoiceResult.Matches && match.contacts.size == 1) {
+                    return VoiceConfirmOutcome.Call(only.number, only.name, heardEnglish)
+                }
+            } else if (pending.contacts.size > 1) {
+                for ((idx, words) in CHOICE_WORD_GROUPS) {
+                    if (idx < pending.contacts.size &&
+                        (allTokens.any { it in words } || latinTokens.any { it in words })
+                    ) {
+                        val chosen = pending.contacts[idx]
+                        return VoiceConfirmOutcome.Call(chosen.number, chosen.name, heardEnglish)
+                    }
+                }
+                val narrowed = parseVoiceCommand(cleanAlts, pending.contacts)
+                if (narrowed is VoiceResult.Matches && narrowed.contacts.size == 1) {
+                    val chosen = narrowed.contacts.first()
+                    return VoiceConfirmOutcome.Call(chosen.number, chosen.name, heardEnglish)
+                }
+            }
+        }
+        is VoiceResult.NoMatch -> Unit
+    }
+
+    return VoiceConfirmOutcome.Unclear(heardEnglish)
+}
 `,
   },
   {
@@ -751,7 +879,7 @@ class CallService : InCallService() {
         super.onCallAdded(call)
         CallHolder.setCall(call, this)
         val intent = Intent(this, InCallActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         startActivity(intent)
     }
@@ -1045,9 +1173,11 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Call
@@ -1063,6 +1193,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
@@ -1092,19 +1223,32 @@ fun IDialerTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composabl
     MaterialTheme(colorScheme = scheme, content = content)
 }
 
+data class VoiceUiState(
+    val stage: String = "idle",
+    val heardEnglish: String = "",
+    val promptText: String = "",
+    val replyEnglish: String = "",
+    val statusNote: String? = null,
+    val pendingResult: VoiceResult? = null
+)
+
 @Composable
 fun IDialerApp(
     hasPermissions: Boolean,
+    isDefaultDialer: Boolean,
     selectedTab: Int,
     onSelectTab: (Int) -> Unit,
     dialNumber: String,
     onDialNumberChange: (String) -> Unit,
     recents: List<RecentCall>,
     contacts: List<Contact>,
-    voiceResult: VoiceResult?,
-    onDismissVoiceResult: () -> Unit,
-    onStartVoiceCommand: () -> Unit,
+    voiceState: VoiceUiState,
+    onVoiceMicClick: () -> Unit,
+    onResetVoice: () -> Unit,
+    onVoiceDirectCall: (String) -> Unit,
     onRequestPermissions: () -> Unit,
+    onRequestDefaultDialer: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     onPlaceCall: (String) -> Unit
 ) {
     val darkTheme = isSystemInDarkTheme()
@@ -1112,7 +1256,13 @@ fun IDialerApp(
     val barColor = if (darkTheme) IosDarkCard else Color.White
 
     if (!hasPermissions) {
-        PermissionNeededScreen(bgColor = bgColor, onRequestPermissions = onRequestPermissions)
+        PermissionNeededScreen(
+            bgColor = bgColor,
+            isDefaultDialer = isDefaultDialer,
+            onRequestDefaultDialer = onRequestDefaultDialer,
+            onRequestPermissions = onRequestPermissions,
+            onOpenAppSettings = onOpenAppSettings
+        )
         return
     }
 
@@ -1130,32 +1280,55 @@ fun IDialerApp(
                 NavigationBarItem(selected = selectedTab == 0, onClick = { onSelectTab(0) }, icon = { Icon(Icons.Filled.DateRange, "Recents") }, label = { Text("Recents") }, colors = itemColors)
                 NavigationBarItem(selected = selectedTab == 1, onClick = { onSelectTab(1) }, icon = { Icon(Icons.Filled.AccountCircle, "Contacts") }, label = { Text("Contacts") }, colors = itemColors)
                 NavigationBarItem(selected = selectedTab == 2, onClick = { onSelectTab(2) }, icon = { Icon(Icons.Filled.Call, "Keypad") }, label = { Text("Keypad") }, colors = itemColors)
-            }
-        },
-        floatingActionButton = {
-            if (selectedTab == 0 || selectedTab == 1) {
-                FloatingActionButton(onClick = onStartVoiceCommand, shape = CircleShape, containerColor = IosBlue, contentColor = Color.White) {
-                    MicCanvasIcon(tint = Color.White, modifier = Modifier.size(26.dp))
-                }
+                NavigationBarItem(selected = selectedTab == 3, onClick = { onSelectTab(3) }, icon = { MicCanvasIcon(tint = LocalContentColor.current, modifier = Modifier.size(22.dp)) }, label = { Text("Voice") }, colors = itemColors)
             }
         }
     ) { innerPadding ->
-        Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-            when (selectedTab) {
-                0 -> RecentsScreen(recents = recents, onCallClick = onPlaceCall)
-                1 -> ContactsScreen(contacts = contacts, onCallClick = onPlaceCall)
-                else -> KeypadScreen(number = dialNumber, onNumberChange = onDialNumberChange, onCallClick = onPlaceCall, onVoiceClick = onStartVoiceCommand)
+        Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+            if (!isDefaultDialer) {
+                Surface(color = IosBlue, modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Default Phone App set nahi hai", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                        TextButton(onClick = onRequestDefaultDialer) {
+                            Text("Set Default", color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                when (selectedTab) {
+                    0 -> RecentsScreen(recents = recents, onCallClick = onPlaceCall)
+                    1 -> ContactsScreen(contacts = contacts, onCallClick = onPlaceCall)
+                    2 -> KeypadScreen(
+                        number = dialNumber,
+                        onNumberChange = onDialNumberChange,
+                        onCallClick = onPlaceCall,
+                        onVoiceClick = { onSelectTab(3) }
+                    )
+                    else -> VoiceScreen(
+                        state = voiceState,
+                        onMicClick = onVoiceMicClick,
+                        onReset = onResetVoice,
+                        onCallDirect = onVoiceDirectCall
+                    )
+                }
             }
         }
-    }
-
-    if (voiceResult != null) {
-        VoiceResultDialog(result = voiceResult, onDismiss = onDismissVoiceResult, onConfirmCall = { num -> onDismissVoiceResult(); onPlaceCall(num) })
     }
 }
 
 @Composable
-private fun PermissionNeededScreen(bgColor: Color, onRequestPermissions: () -> Unit) {
+private fun PermissionNeededScreen(
+    bgColor: Color,
+    isDefaultDialer: Boolean,
+    onRequestDefaultDialer: () -> Unit,
+    onRequestPermissions: () -> Unit,
+    onOpenAppSettings: () -> Unit
+) {
     val darkTheme = isSystemInDarkTheme()
     val cardColor = if (darkTheme) IosDarkCard else Color.White
     val titleColor = if (darkTheme) Color.White else Color.Black
@@ -1163,13 +1336,23 @@ private fun PermissionNeededScreen(bgColor: Color, onRequestPermissions: () -> U
         Surface(shape = RoundedCornerShape(16.dp), color = cardColor, modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(Icons.Filled.Call, null, tint = IosBlue, modifier = Modifier.size(48.dp))
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(14.dp))
                 Text("Permission do", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = titleColor)
                 Spacer(modifier = Modifier.height(10.dp))
-                Text("iDialer ko call lagane, contacts dikhane aur recent call log padhne ke liye Phone, Contacts aur Call Log permission chahiye.", fontSize = 15.sp, color = IosSecondaryText, textAlign = TextAlign.Center)
-                Spacer(modifier = Modifier.height(22.dp))
-                Button(onClick = onRequestPermissions, shape = RoundedCornerShape(12.dp), colors = ButtonDefaults.buttonColors(containerColor = IosBlue, contentColor = Color.White), modifier = Modifier.fillMaxWidth().height(50.dp)) {
-                    Text("Permission Allow Karo", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text("Pehle iDialer ko Default Phone App set karo, phir Contacts aur Call Log allow karo. Agar 'denied access' aaye to App Info -> 3 dots -> Allow restricted settings ON karo.", fontSize = 14.sp, color = IosSecondaryText, textAlign = TextAlign.Center)
+                Spacer(modifier = Modifier.height(20.dp))
+                if (!isDefaultDialer) {
+                    Button(onClick = onRequestDefaultDialer, shape = RoundedCornerShape(12.dp), colors = ButtonDefaults.buttonColors(containerColor = IosGreen, contentColor = Color.White), modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                        Text("1. Default Dialer Set Karo", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+                Button(onClick = onRequestPermissions, shape = RoundedCornerShape(12.dp), colors = ButtonDefaults.buttonColors(containerColor = IosBlue, contentColor = Color.White), modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                    Text(if (isDefaultDialer) "Permission Allow Karo" else "2. Permission Allow Karo", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                TextButton(onClick = onOpenAppSettings) {
+                    Text("App Info (Restricted Settings Kholo)", color = IosBlue, fontSize = 14.sp)
                 }
             }
         }
@@ -1309,25 +1492,212 @@ private fun KeypadScreen(number: String, onNumberChange: (String) -> Unit, onCal
 }
 
 @Composable
-private fun VoiceResultDialog(result: VoiceResult, onDismiss: () -> Unit, onConfirmCall: (String) -> Unit) {
-    when (result) {
-        is VoiceResult.Number -> AlertDialog(onDismissRequest = onDismiss, title = { Text("Call this number?") }, text = { Text(result.number, fontSize = 20.sp, fontWeight = FontWeight.Medium) }, confirmButton = { TextButton(onClick = { onConfirmCall(result.number) }) { Text("Call", color = IosGreen, fontWeight = FontWeight.Bold) } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
-        is VoiceResult.Matches -> if (result.contacts.size == 1) {
-            val c = result.contacts.first()
-            AlertDialog(onDismissRequest = onDismiss, title = { Text("Call \${c.name}?") }, text = { Text(c.number, fontSize = 17.sp) }, confirmButton = { TextButton(onClick = { onConfirmCall(c.number) }) { Text("Call", color = IosGreen, fontWeight = FontWeight.Bold) } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
-        } else {
-            AlertDialog(onDismissRequest = onDismiss, title = { Text("Kisko call karein?") }, text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    result.contacts.forEachIndexed { idx, c ->
-                        Row(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { onConfirmCall(c.number) }.padding(vertical = 12.dp, horizontal = 8.dp)) {
-                            Text("\${c.name} \\u00B7 \${c.number}", fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+private fun VoiceScreen(
+    state: VoiceUiState,
+    onMicClick: () -> Unit,
+    onReset: () -> Unit,
+    onCallDirect: (String) -> Unit
+) {
+    val darkTheme = isSystemInDarkTheme()
+    val cardColor = if (darkTheme) IosDarkCard else Color.White
+    val primaryText = if (darkTheme) Color.White else Color.Black
+    val dividerColor = if (darkTheme) Color(0xFF2C2C2E) else Color(0xFFE5E5EA)
+    val isListening = state.stage == "listening_command" || state.stage == "listening_confirm"
+    val isSpeaking = state.stage == "speaking"
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Voice", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = primaryText)
+            if (state.pendingResult != null || state.heardEnglish.isNotEmpty()) {
+                TextButton(onClick = onReset) {
+                    Text("Reset", color = IosBlue, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            val circleColor = when {
+                isListening -> IosRed
+                isSpeaking -> IosGreen
+                else -> IosBlue
+            }
+            Box(
+                modifier = Modifier
+                    .size(96.dp)
+                    .clip(CircleShape)
+                    .background(circleColor)
+                    .clickable(onClick = onMicClick),
+                contentAlignment = Alignment.Center
+            ) {
+                if (isSpeaking) {
+                    VoiceSpeakerCanvasIcon(tint = Color.White, modifier = Modifier.size(40.dp))
+                } else {
+                    MicCanvasIcon(tint = Color.White, modifier = Modifier.size(40.dp))
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            val headline = when (state.stage) {
+                "listening_command" -> "Listening\\u2026 speak name or number"
+                "speaking" -> "Asking confirmation\\u2026"
+                "listening_confirm" -> "Listening for your confirmation\\u2026"
+                else -> if (state.pendingResult != null && state.pendingResult !is VoiceResult.NoMatch) {
+                    "Tap mic to confirm by voice"
+                } else {
+                    "Tap mic & say: Rahul ko call karo"
+                }
+            }
+            Text(
+                text = headline,
+                color = primaryText,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center
+            )
+
+            if (state.heardEnglish.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Heard (English): \\"\${state.heardEnglish}\\"",
+                    color = IosSecondaryText,
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            if (state.promptText.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(color = cardColor, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = state.promptText,
+                        color = primaryText,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                    )
+                }
+            }
+
+            if (state.replyEnglish.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Your reply: \\"\${state.replyEnglish}\\"",
+                    color = IosSecondaryText,
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            if (!state.statusNote.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = state.statusNote,
+                    color = IosRed,
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+
+        when (val result = state.pendingResult) {
+            is VoiceResult.Number -> {
+                Surface(color = cardColor, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text("Detected Number", color = IosSecondaryText, fontSize = 13.sp)
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(result.number, color = primaryText, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedButton(
+                                onClick = onReset,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f).height(46.dp)
+                            ) {
+                                Text("Cancel", color = IosRed, fontWeight = FontWeight.SemiBold)
+                            }
+                            Button(
+                                onClick = { onCallDirect(result.number) },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = IosGreen, contentColor = Color.White),
+                                modifier = Modifier.weight(1f).height(46.dp)
+                            ) {
+                                Text("Call Now", fontWeight = FontWeight.SemiBold)
+                            }
                         }
-                        if (idx < result.contacts.lastIndex) HorizontalDivider(thickness = 0.5.dp)
                     }
                 }
-            }, confirmButton = {}, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
+            }
+            is VoiceResult.Matches -> {
+                Surface(color = cardColor, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column {
+                        result.contacts.forEachIndexed { idx, contact ->
+                            val engName = toEnglishScript(contact.name)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onCallDirect(contact.number) }
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier.size(32.dp).clip(CircleShape).background(IosBlue.copy(alpha = 0.15f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("\${idx + 1}", color = IosBlue, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(engName, color = primaryText, fontSize = 17.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(contact.number, color = IosSecondaryText, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                Box(
+                                    modifier = Modifier.size(36.dp).clip(CircleShape).background(IosGreen),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Filled.Call, "Call", tint = Color.White, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            if (idx < result.contacts.lastIndex) {
+                                HorizontalDivider(color = dividerColor, thickness = 0.5.dp, modifier = Modifier.padding(start = 58.dp))
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                TextButton(onClick = onReset, modifier = Modifier.fillMaxWidth()) {
+                    Text("Cancel", color = IosRed, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            is VoiceResult.NoMatch -> {
+                Surface(color = cardColor, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("No matching contact found", color = primaryText, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Heard: \\"\${state.heardEnglish.ifBlank { "nothing" }}\\" \\u00B7 Try saying a contact name or phone number",
+                            color = IosSecondaryText,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+            null -> Unit
         }
-        is VoiceResult.NoMatch -> AlertDialog(onDismissRequest = onDismiss, title = { Text("Contact nahi mila") }, text = { Text("Suna: \\"\${result.spokenText.ifBlank { "(kuch sunai nahi diya)" }}\\"\\n\\nAise bolo: \\"Rahul ko call karo\\"") }, confirmButton = { TextButton(onClick = onDismiss) { Text("OK", color = IosBlue) } })
     }
 }
 
@@ -1348,6 +1718,20 @@ fun MicCanvasIcon(tint: Color, modifier: Modifier = Modifier) {
         drawLine(tint, Offset(w * 0.32f, h * 0.88f), Offset(w * 0.68f, h * 0.88f), stroke, StrokeCap.Round)
     }
 }
+
+@Composable
+private fun VoiceSpeakerCanvasIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width; val h = size.height; val stroke = w * 0.08f
+        val p = Path().apply {
+            moveTo(w * 0.14f, h * 0.38f); lineTo(w * 0.34f, h * 0.38f); lineTo(w * 0.56f, h * 0.20f)
+            lineTo(w * 0.56f, h * 0.80f); lineTo(w * 0.34f, h * 0.62f); lineTo(w * 0.14f, h * 0.62f); close()
+        }
+        drawPath(p, tint)
+        drawArc(tint, -42f, 84f, false, Offset(w * 0.44f, h * 0.32f), Size(w * 0.30f, h * 0.36f), style = Stroke(stroke, cap = StrokeCap.Round))
+        drawArc(tint, -45f, 90f, false, Offset(w * 0.46f, h * 0.18f), Size(w * 0.44f, h * 0.64f), style = Stroke(stroke, cap = StrokeCap.Round))
+    }
+}
 `,
   },
   {
@@ -1362,13 +1746,17 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.speech.RecognizerIntent
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
 import androidx.core.content.ContextCompat
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -1380,13 +1768,18 @@ class MainActivity : ComponentActivity() {
     )
 
     private var hasAllPermissions by mutableStateOf(false)
+    private var isDefaultDialer by mutableStateOf(false)
     private var selectedTab by mutableIntStateOf(0)
     private var dialNumber by mutableStateOf("")
     private var recentsList by mutableStateOf<List<RecentCall>>(emptyList())
     private var contactsList by mutableStateOf<List<Contact>>(emptyList())
-    private var voiceResult by mutableStateOf<VoiceResult?>(null)
+    private var voiceState by mutableStateOf(VoiceUiState())
     private var refreshTick by mutableIntStateOf(0)
     private var rolePromptShown = false
+
+    private var isListeningForConfirmation = false
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -1396,32 +1789,53 @@ class MainActivity : ComponentActivity() {
                 ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
         }
         hasAllPermissions = allGranted
+        isDefaultDialer = checkIsDefaultDialer()
         if (allGranted) {
             refreshTick++
-            requestDefaultDialerRoleIfNeeded()
         }
     }
 
     private val roleLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) {}
+    ) {
+        isDefaultDialer = checkIsDefaultDialer()
+        hasAllPermissions = checkAllPermissionsGranted()
+        if (hasAllPermissions) {
+            refreshTick++
+        } else {
+            permissionLauncher.launch(requiredPermissions)
+        }
+    }
 
     private val speechLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).orEmpty()
-            voiceResult = parseVoiceCommand(spoken, contactsList)
+        if (result.resultCode != Activity.RESULT_OK) {
+            voiceState = voiceState.copy(stage = "idle")
+            return@registerForActivityResult
+        }
+        val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).orEmpty()
+        if (isListeningForConfirmation) {
+            handleVoiceConfirmationResult(spoken)
+        } else {
+            handleInitialVoiceResult(spoken)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handleDialIntent(intent)
+        initTextToSpeech()
 
+        isDefaultDialer = checkIsDefaultDialer()
         hasAllPermissions = checkAllPermissionsGranted()
-        if (hasAllPermissions) requestDefaultDialerRoleIfNeeded()
-        else permissionLauncher.launch(requiredPermissions)
+
+        // Android 13/14+ me pehle ROLE_DIALER mangna zaroori hai taaki READ_CALL_LOG block na ho
+        if (!isDefaultDialer) {
+            requestDefaultDialerRole(force = false)
+        } else if (!hasAllPermissions) {
+            permissionLauncher.launch(requiredPermissions)
+        }
 
         setContent {
             IDialerTheme {
@@ -1434,16 +1848,23 @@ class MainActivity : ComponentActivity() {
 
                 IDialerApp(
                     hasPermissions = hasAllPermissions,
+                    isDefaultDialer = isDefaultDialer,
                     selectedTab = selectedTab,
                     onSelectTab = { selectedTab = it },
                     dialNumber = dialNumber,
                     onDialNumberChange = { dialNumber = it },
                     recents = recentsList,
                     contacts = contactsList,
-                    voiceResult = voiceResult,
-                    onDismissVoiceResult = { voiceResult = null },
-                    onStartVoiceCommand = { launchVoiceRecognition() },
+                    voiceState = voiceState,
+                    onVoiceMicClick = { handleVoiceMicClick() },
+                    onResetVoice = { resetVoiceFlow() },
+                    onVoiceDirectCall = { number ->
+                        resetVoiceFlow()
+                        placeCall(this@MainActivity, number)
+                    },
                     onRequestPermissions = { permissionLauncher.launch(requiredPermissions) },
+                    onRequestDefaultDialer = { requestDefaultDialerRole(force = true) },
+                    onOpenAppSettings = { openAppSettings() },
                     onPlaceCall = { number -> placeCall(this@MainActivity, number) }
                 )
             }
@@ -1452,8 +1873,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        isDefaultDialer = checkIsDefaultDialer()
         hasAllPermissions = checkAllPermissionsGranted()
         if (hasAllPermissions) refreshTick++
+    }
+
+    override fun onDestroy() {
+        tts?.stop()
+        tts?.shutdown()
+        tts = null
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -1461,18 +1890,174 @@ class MainActivity : ComponentActivity() {
         handleDialIntent(intent)
     }
 
+    private fun initTextToSpeech() {
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                val res = tts?.setLanguage(Locale("en", "IN"))
+                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    tts?.setLanguage(Locale.US)
+                }
+                tts?.setSpeechRate(0.98f)
+                ttsReady = true
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {}
+                    override fun onDone(utteranceId: String?) {
+                        runOnUiThread { handleTtsFinished(utteranceId) }
+                    }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        runOnUiThread { handleTtsFinished(utteranceId) }
+                    }
+                })
+            }
+        }
+    }
+
+    private fun handleTtsFinished(utteranceId: String?) {
+        when (utteranceId) {
+            "ASK_CONFIRM" -> {
+                if (voiceState.pendingResult != null && voiceState.pendingResult !is VoiceResult.NoMatch) {
+                    launchVoiceRecognition(forConfirmation = true)
+                } else {
+                    voiceState = voiceState.copy(stage = "idle")
+                }
+            }
+            "INFO_ONLY" -> {
+                voiceState = voiceState.copy(stage = "idle")
+            }
+        }
+    }
+
+    private fun speakPrompt(text: String, utteranceId: String) {
+        voiceState = voiceState.copy(stage = "speaking", promptText = text)
+        val engine = tts
+        if (ttsReady && engine != null) {
+            val status = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            if (status != TextToSpeech.SUCCESS) {
+                handleTtsFinished(utteranceId)
+            }
+        } else {
+            handleTtsFinished(utteranceId)
+        }
+    }
+
+    private fun handleVoiceMicClick() {
+        if (voiceState.stage == "speaking") {
+            tts?.stop()
+            voiceState = voiceState.copy(stage = "idle")
+            return
+        }
+        val pending = voiceState.pendingResult
+        if (pending != null && pending !is VoiceResult.NoMatch) {
+            launchVoiceRecognition(forConfirmation = true)
+        } else {
+            launchVoiceRecognition(forConfirmation = false)
+        }
+    }
+
+    private fun resetVoiceFlow() {
+        tts?.stop()
+        voiceState = VoiceUiState()
+    }
+
+    private fun handleInitialVoiceResult(spoken: List<String>) {
+        val englishHeard = toEnglishScript(spoken.firstOrNull().orEmpty())
+        val parsed = parseVoiceCommand(spoken, contactsList)
+        voiceState = VoiceUiState(
+            heardEnglish = englishHeard,
+            pendingResult = parsed
+        )
+
+        when (parsed) {
+            is VoiceResult.NoMatch -> {
+                speakPrompt("No matching contact found. Please try again.", "INFO_ONLY")
+            }
+            is VoiceResult.Number -> {
+                speakPrompt("Do you want to call \${parsed.number}? Say yes or no.", "ASK_CONFIRM")
+            }
+            is VoiceResult.Matches -> {
+                if (parsed.contacts.size == 1) {
+                    val engName = toEnglishScript(parsed.contacts.first().name)
+                    speakPrompt("Do you want to call \$engName? Say yes or no.", "ASK_CONFIRM")
+                } else {
+                    val choices = parsed.contacts.mapIndexed { idx, c ->
+                        "Number \${idx + 1}, \${toEnglishScript(c.name)}"
+                    }.joinToString(". ")
+                    speakPrompt("Who do you want to call? \$choices. Say the number or name.", "ASK_CONFIRM")
+                }
+            }
+        }
+    }
+
+    private fun handleVoiceConfirmationResult(spoken: List<String>) {
+        val pending = voiceState.pendingResult
+        if (pending == null || pending is VoiceResult.NoMatch) {
+            voiceState = voiceState.copy(stage = "idle")
+            return
+        }
+
+        when (val outcome = parseVoiceConfirmation(spoken, pending)) {
+            is VoiceConfirmOutcome.Call -> {
+                resetVoiceFlow()
+                placeCall(this@MainActivity, outcome.number)
+            }
+            is VoiceConfirmOutcome.Cancel -> {
+                voiceState = VoiceUiState(
+                    heardEnglish = voiceState.heardEnglish,
+                    replyEnglish = outcome.heardEnglish
+                )
+                speakPrompt("Call cancelled.", "INFO_ONLY")
+            }
+            is VoiceConfirmOutcome.Unclear -> {
+                voiceState = voiceState.copy(
+                    stage = "idle",
+                    replyEnglish = outcome.heardEnglish,
+                    statusNote = "Reply clear nahi tha. Mic tap karke Yes, No, ya number bolo."
+                )
+            }
+        }
+    }
+
     private fun checkAllPermissionsGranted(): Boolean = requiredPermissions.all {
         ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun requestDefaultDialerRoleIfNeeded() {
-        if (rolePromptShown) return
-        val roleManager = getSystemService(RoleManager::class.java) ?: return
-        if (roleManager.isRoleAvailable(RoleManager.ROLE_DIALER) &&
+    private fun checkIsDefaultDialer(): Boolean {
+        val roleManager = getSystemService(RoleManager::class.java) ?: return false
+        return roleManager.isRoleHeld(RoleManager.ROLE_DIALER)
+    }
+
+    private fun requestDefaultDialerRole(force: Boolean) {
+        if (!force && rolePromptShown) return
+        val roleManager = getSystemService(RoleManager::class.java)
+        if (roleManager != null &&
+            roleManager.isRoleAvailable(RoleManager.ROLE_DIALER) &&
             !roleManager.isRoleHeld(RoleManager.ROLE_DIALER)
         ) {
             rolePromptShown = true
-            try { roleLauncher.launch(roleManager.createRequestRoleIntent(RoleManager.ROLE_DIALER)) } catch (_: Exception) {}
+            try {
+                roleLauncher.launch(roleManager.createRequestRoleIntent(RoleManager.ROLE_DIALER))
+                return
+            } catch (_: Exception) {
+            }
+        }
+        if (force) {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+            } catch (_: Exception) {
+                openAppSettings()
+            }
+        }
+    }
+
+    private fun openAppSettings() {
+        try {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", packageName, null)
+            )
+            startActivity(intent)
+        } catch (_: Exception) {
         }
     }
 
@@ -1488,16 +2073,25 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun launchVoiceRecognition() {
+    private fun launchVoiceRecognition(forConfirmation: Boolean) {
+        isListeningForConfirmation = forConfirmation
+        voiceState = voiceState.copy(
+            stage = if (forConfirmation) "listening_confirm" else "listening_command",
+            statusNote = null
+        )
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Bolo: Rahul ko call karo")
+            putExtra(
+                RecognizerIntent.EXTRA_PROMPT,
+                if (forConfirmation) "Bolo: Yes / No / 1 / 2" else "Bolo: Rahul ko call karo"
+            )
         }
         try {
             speechLauncher.launch(intent)
         } catch (_: ActivityNotFoundException) {
+            voiceState = voiceState.copy(stage = "idle")
             Toast.makeText(this, "Voice recognition is phone me available nahi hai", Toast.LENGTH_SHORT).show()
         }
     }
