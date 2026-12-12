@@ -161,7 +161,7 @@ dependencies {
         android:icon="@android:drawable/sym_action_call"
         android:label="iDialer"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.DeviceDefault.DayNight.NoActionBar">
+        android:theme="@style/Theme.IDialer">
 
         <activity
             android:name=".MainActivity"
@@ -210,6 +210,26 @@ dependencies {
     </application>
 
 </manifest>
+`,
+  },
+  {
+    path: 'app/src/main/res/values/themes.xml',
+    content: `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.IDialer" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@android:color/white</item>
+    </style>
+</resources>
+`,
+  },
+  {
+    path: 'app/src/main/res/values-night/themes.xml',
+    content: `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.IDialer" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+</resources>
 `,
   },
   {
