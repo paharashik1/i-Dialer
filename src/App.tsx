@@ -1,0 +1,736 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Clock,
+  Download,
+  Grid3x3,
+  Mic,
+  Settings,
+  UserRound,
+  WifiOff,
+} from 'lucide-react';
+import { downloadAndroidProjectZip } from './androidProject';
+import { AndroidCodeModal } from './components/AndroidCodeModal';
+import { ContactSheet } from './components/ContactSheet';
+import {
+  ContactsTab,
+  KeypadTab,
+  RecentsTab,
+  VoiceConfirmDialog,
+} from './components/DialerTabs';
+import {
+  InCallOverlay,
+  type ActiveCallSession,
+} from './components/InCallOverlay';
+import {
+  SettingsSheet,
+  type CallBehavior,
+} from './components/SettingsSheet';
+import { VoiceSheet } from './components/VoiceSheet';
+import { playDtmfTone } from './dtmfAudio';
+import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
+import {
+  parseVCardFile,
+  pickContactsFromDevice,
+  triggerSystemPhoneCall,
+} from './phoneActions';
+import {
+  parseVoiceCommand,
+  type Contact,
+  type RecentCall,
+  type VoiceResult,
+} from './voiceCommand';
+
+type TabKey = 'recents' | 'contacts' | 'keypad';
+
+// Clean v3 keys so old sample/demo contacts are never shown
+const CONTACTS_STORAGE_KEY = 'idialer_contacts_v3';
+const RECENTS_STORAGE_KEY = 'idialer_recents_v3';
+const THEME_STORAGE_KEY = 'idialer_theme_v1';
+const CALL_MODE_STORAGE_KEY = 'idialer_call_mode_v1';
+
+export default function App() {
+  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const isOnline = useOnlineStatus();
+
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === 'dark') return true;
+      if (saved === 'light') return false;
+      return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+    } catch {
+      return false;
+    }
+  });
+
+  const [callBehavior, setCallBehavior] = useState<CallBehavior>(() => {
+    try {
+      const saved = localStorage.getItem(CALL_MODE_STORAGE_KEY);
+      if (saved === 'in_app_screen' || saved === 'real_tel') return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 'real_tel';
+  });
+
+  const [contacts, setContacts] = useState<Contact[]>(() => {
+    try {
+      const raw = localStorage.getItem(CONTACTS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Contact[];
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return [];
+  });
+
+  const [recents, setRecents] = useState<RecentCall[]>(() => {
+    try {
+      const raw = localStorage.getItem(RECENTS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as RecentCall[];
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return [];
+  });
+
+  const [mobileTab, setMobileTab] = useState<TabKey>('keypad');
+  const [desktopListTab, setDesktopListTab] = useState<'recents' | 'contacts'>('contacts');
+  const [dialNumber, setDialNumber] = useState('');
+  const [prefillNewNumber, setPrefillNewNumber] = useState<string | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const [selectedContact, setSelectedContact] = useState<Contact | null>(null);
+  const [voiceSheetOpen, setVoiceSheetOpen] = useState(false);
+  const [voiceResult, setVoiceResult] = useState<VoiceResult | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [showCodeModal, setShowCodeModal] = useState(false);
+  const [callSession, setCallSession] = useState<ActiveCallSession | null>(null);
+
+  const dialingTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const vcfInputRef = useRef<HTMLInputElement | null>(null);
+
+  const showToast = (msg: string) => {
+    setToastMessage(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToastMessage(null), 3200);
+  };
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', darkMode ? '#000000' : '#F2F2F7');
+    }
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, darkMode ? 'dark' : 'light');
+    } catch {
+      // Ignore storage errors
+    }
+  }, [darkMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(CALL_MODE_STORAGE_KEY, callBehavior);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [callBehavior]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(CONTACTS_STORAGE_KEY, JSON.stringify(contacts));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [contacts]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(RECENTS_STORAGE_KEY, JSON.stringify(recents));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [recents]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tel = params.get('tel');
+    if (tel) {
+      const cleaned = tel.replace(/[^\d+*#]/g, '');
+      if (cleaned) {
+        setDialNumber(cleaned);
+        setMobileTab('keypad');
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        settingsOpen ||
+        voiceSheetOpen ||
+        selectedContact
+      ) {
+        return;
+      }
+      if (/^[0-9*#+]$/.test(e.key)) {
+        playDtmfTone(e.key);
+        setDialNumber((prev) => prev + e.key);
+      } else if (e.key === 'Backspace') {
+        setDialNumber((prev) => prev.slice(0, -1));
+      } else if (e.key === 'Enter' && dialNumber.trim()) {
+        handleCall(dialNumber.trim(), null, true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dialNumber, settingsOpen, voiceSheetOpen, selectedContact, callBehavior, contacts]);
+
+  useEffect(() => {
+    return () => {
+      if (dialingTimerRef.current) window.clearTimeout(dialingTimerRef.current);
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const lookupContact = (rawNumber: string): Contact | undefined => {
+    const cleanDigits = rawNumber.replace(/\D/g, '');
+    if (!cleanDigits) return undefined;
+    const tail = cleanDigits.slice(-10);
+    return contacts.find((c) => {
+      const cDigits = c.number.replace(/\D/g, '');
+      return cDigits === cleanDigits || (tail.length >= 7 && cDigits.endsWith(tail));
+    });
+  };
+
+  // When triggered from a native <a href="tel:..."> link, the browser already handles dialing;
+  // programmaticTrigger=true is only used for keyboard Enter or ContactSheet button fallback.
+  const handleCall = (
+    rawNumber: string,
+    explicitName?: string | null,
+    programmaticTrigger = false
+  ) => {
+    const trimmed = rawNumber.trim();
+    if (!trimmed) return;
+
+    const matched = lookupContact(trimmed);
+    const resolvedName = explicitName?.trim() || matched?.name || null;
+
+    setRecents((prev) =>
+      [
+        {
+          id: `r_${Date.now()}`,
+          name: resolvedName,
+          number: trimmed,
+          type: 'outgoing' as const,
+          dateMillis: Date.now(),
+        },
+        ...prev,
+      ].slice(0, 100)
+    );
+
+    if (callBehavior === 'real_tel') {
+      if (programmaticTrigger) {
+        triggerSystemPhoneCall(trimmed);
+      }
+      return;
+    }
+
+    if (dialingTimerRef.current) {
+      window.clearTimeout(dialingTimerRef.current);
+    }
+
+    setCallSession({
+      displayName: resolvedName || trimmed,
+      number: trimmed,
+      status: 'dialing',
+      connectedAt: null,
+    });
+
+    dialingTimerRef.current = window.setTimeout(() => {
+      setCallSession((curr) =>
+        curr && curr.status === 'dialing'
+          ? { ...curr, status: 'active', connectedAt: Date.now() }
+          : curr
+      );
+    }, 1800);
+  };
+
+  const handleEndCall = () => {
+    if (dialingTimerRef.current) {
+      window.clearTimeout(dialingTimerRef.current);
+      dialingTimerRef.current = null;
+    }
+    setCallSession(null);
+  };
+
+  const handleAddContact = (name: string, number: string, label: string) => {
+    const cleanDigits = number.replace(/\D/g, '');
+    const dedupeKey = `${name.toLowerCase()}|${cleanDigits}`;
+
+    setContacts((prev) => {
+      const exists = prev.some(
+        (c) => `${c.name.toLowerCase()}|${c.number.replace(/\D/g, '')}` === dedupeKey
+      );
+      if (exists) return prev;
+      return [...prev, { id: `c_${Date.now()}`, name, number, label, favorite: false }].sort(
+        (a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase())
+      );
+    });
+    showToast(`${name} save ho gaya`);
+  };
+
+  const handleImportContacts = (
+    items: Array<{ name: string; number: string; label?: string }>
+  ): number => {
+    let addedCount = 0;
+    setContacts((prev) => {
+      const seen = new Set(
+        prev.map((c) => `${c.name.toLowerCase()}|${c.number.replace(/\D/g, '')}`)
+      );
+      const next = [...prev];
+      items.forEach((item, idx) => {
+        const cleanName = item.name.trim();
+        const cleanNum = item.number.trim();
+        if (!cleanNum) return;
+        const key = `${(cleanName || cleanNum).toLowerCase()}|${cleanNum.replace(/\D/g, '')}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          addedCount++;
+          next.push({
+            id: `c_imp_${Date.now()}_${idx}`,
+            name: cleanName || cleanNum,
+            number: cleanNum,
+            label: item.label || 'mobile',
+            favorite: false,
+          });
+        }
+      });
+      return next.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+    });
+    return addedCount;
+  };
+
+  const handlePickPhoneContacts = async () => {
+    try {
+      const picked = await pickContactsFromDevice();
+      if (picked.length > 0) {
+        const added = handleImportContacts(picked);
+        showToast(`${added} phone contacts import ho gaye`);
+      }
+    } catch {
+      showToast('Phone picker available nahi hai — .vcf file import try karo');
+    }
+  };
+
+  const handleVcfUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseVCardFile(text);
+      if (parsed.length === 0) {
+        showToast('Is .vcf file me koi contact nahi mila');
+      } else {
+        const added = handleImportContacts(parsed);
+        showToast(`${added} contacts import ho gaye`);
+      }
+    } catch {
+      showToast('.vcf file read nahi ho paayi');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleToggleFavorite = (id: string) => {
+    setContacts((prev) =>
+      prev.map((c) => (c.id === id ? { ...c, favorite: !c.favorite } : c))
+    );
+    setSelectedContact((curr) =>
+      curr && curr.id === id ? { ...curr, favorite: !curr.favorite } : curr
+    );
+  };
+
+  const handleUpdateContact = (id: string, name: string, number: string, label: string) => {
+    setContacts((prev) =>
+      prev
+        .map((c) => (c.id === id ? { ...c, name, number, label } : c))
+        .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+    );
+    setSelectedContact((curr) =>
+      curr && curr.id === id ? { ...curr, name, number, label } : curr
+    );
+  };
+
+  const handleDeleteContact = (id: string) => {
+    setContacts((prev) => prev.filter((c) => c.id !== id));
+  };
+
+  const handleInspectNumber = (number: string, name?: string | null) => {
+    const existing = lookupContact(number);
+    if (existing) {
+      setSelectedContact(existing);
+    } else {
+      setPrefillNewNumber(number);
+      setMobileTab('contacts');
+      setDesktopListTab('contacts');
+      if (name && name !== number) {
+        setDialNumber(number);
+      }
+    }
+  };
+
+  const handleSaveTypedNumber = (num: string) => {
+    setPrefillNewNumber(num);
+    setMobileTab('contacts');
+    setDesktopListTab('contacts');
+  };
+
+  const useRealTelLinks = callBehavior === 'real_tel';
+
+  return (
+    <div className="flex h-[100dvh] flex-col bg-[#F2F2F7] text-black transition-colors duration-200 dark:bg-black dark:text-white">
+      <input
+        ref={vcfInputRef}
+        type="file"
+        accept=".vcf,text/vcard,text/x-vcard"
+        onChange={handleVcfUpload}
+        className="hidden"
+      />
+
+      {/* Top Bar */}
+      <header className="shrink-0 border-b border-black/10 bg-white/85 backdrop-blur-md dark:border-white/10 dark:bg-[#1C1C1E]/85">
+        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-8 px-4 sm:px-6">
+          <button
+            type="button"
+            onClick={() => {
+              setMobileTab('keypad');
+              setDesktopListTab('contacts');
+            }}
+            className="text-lg font-bold tracking-tight text-black whitespace-nowrap shrink-0 dark:text-white"
+          >
+            iDialer
+          </button>
+
+          <nav className="hidden items-center gap-6 text-sm font-medium text-[#636366] lg:flex dark:text-[#AEAEB2]">
+            <button
+              type="button"
+              onClick={() => setDesktopListTab('recents')}
+              className={`transition-colors whitespace-nowrap shrink-0 hover:text-black dark:hover:text-white ${
+                desktopListTab === 'recents' ? 'text-[#0A84FF] dark:text-[#0A84FF]' : ''
+              }`}
+            >
+              Recents
+            </button>
+            <button
+              type="button"
+              onClick={() => setDesktopListTab('contacts')}
+              className={`transition-colors whitespace-nowrap shrink-0 hover:text-black dark:hover:text-white ${
+                desktopListTab === 'contacts' ? 'text-[#0A84FF] dark:text-[#0A84FF]' : ''
+              }`}
+            >
+              Contacts
+            </button>
+            <button
+              type="button"
+              onClick={() => setVoiceSheetOpen(true)}
+              className="transition-colors whitespace-nowrap shrink-0 hover:text-black dark:hover:text-white"
+            >
+              Voice Call
+            </button>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="transition-colors whitespace-nowrap shrink-0 hover:text-black dark:hover:text-white"
+            >
+              Settings
+            </button>
+          </nav>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {!isInstalled && isInstallable ? (
+              <button
+                type="button"
+                onClick={() => install()}
+                className="flex items-center gap-1.5 rounded-lg bg-[#34C759] px-3.5 py-2 text-xs font-semibold text-white transition-opacity hover:opacity-90 whitespace-nowrap shrink-0"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Install App
+              </button>
+            ) : !isInstalled && isIOS ? (
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="rounded-lg bg-[#0A84FF] px-3.5 py-2 text-xs font-semibold text-white transition-opacity hover:opacity-90 whitespace-nowrap shrink-0"
+              >
+                Install
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                aria-label="Open settings"
+                className="flex h-10 w-10 items-center justify-center rounded-full text-[#636366] transition-colors hover:bg-black/5 dark:text-[#AEAEB2] dark:hover:bg-white/10"
+              >
+                <Settings className="h-5 w-5" />
+              </button>
+            )}
+            {!isInstalled && (isInstallable || isIOS) && (
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                aria-label="Open settings"
+                className="flex h-10 w-10 items-center justify-center rounded-full text-[#636366] transition-colors hover:bg-black/5 lg:hidden dark:text-[#AEAEB2] dark:hover:bg-white/10"
+              >
+                <Settings className="h-5 w-5" />
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Main Body */}
+      <main className="relative min-h-0 flex-1 overflow-hidden">
+        {/* Mobile 3-Tab Layout */}
+        <div className="relative h-full lg:hidden">
+          {mobileTab === 'recents' && (
+            <RecentsTab
+              recents={recents}
+              contacts={contacts}
+              useRealTelLinks={useRealTelLinks}
+              onCall={(num, name) => handleCall(num, name, false)}
+              onDeleteRecent={(id) => setRecents((prev) => prev.filter((r) => r.id !== id))}
+              onInspectNumber={handleInspectNumber}
+              onDownloadAndroidZip={downloadAndroidProjectZip}
+            />
+          )}
+          {mobileTab === 'contacts' && (
+            <ContactsTab
+              contacts={contacts}
+              useRealTelLinks={useRealTelLinks}
+              prefillNewNumber={prefillNewNumber}
+              onClearPrefillNewNumber={() => setPrefillNewNumber(null)}
+              onCall={(num, name) => handleCall(num, name, false)}
+              onAddContact={handleAddContact}
+              onSelectContact={setSelectedContact}
+              onPickPhoneContacts={handlePickPhoneContacts}
+              onImportVcfClick={() => vcfInputRef.current?.click()}
+            />
+          )}
+          {mobileTab === 'keypad' && (
+            <KeypadTab
+              number={dialNumber}
+              contacts={contacts}
+              useRealTelLinks={useRealTelLinks}
+              onNumberChange={setDialNumber}
+              onCall={(num, name) => handleCall(num, name, false)}
+              onVoiceClick={() => setVoiceSheetOpen(true)}
+              onSaveTypedNumber={handleSaveTypedNumber}
+            />
+          )}
+
+          {(mobileTab === 'recents' || mobileTab === 'contacts') && (
+            <button
+              type="button"
+              onClick={() => setVoiceSheetOpen(true)}
+              aria-label="Voice command"
+              className="fixed right-5 bottom-[84px] z-30 flex h-14 w-14 items-center justify-center rounded-full bg-[#0A84FF] text-white shadow-lg transition-transform duration-150 active:scale-95"
+            >
+              <Mic className="h-6 w-6" />
+            </button>
+          )}
+        </div>
+
+        {/* Desktop 2-Column Layout */}
+        <div className="mx-auto hidden h-full max-w-6xl grid-cols-[1fr_390px] gap-6 px-6 py-5 lg:grid">
+          <section className="relative min-h-0 overflow-hidden rounded-2xl bg-[#F2F2F7] dark:bg-black">
+            {desktopListTab === 'recents' ? (
+              <RecentsTab
+                recents={recents}
+                contacts={contacts}
+                useRealTelLinks={useRealTelLinks}
+                onCall={(num, name) => handleCall(num, name, false)}
+                onDeleteRecent={(id) => setRecents((prev) => prev.filter((r) => r.id !== id))}
+                onInspectNumber={handleInspectNumber}
+                onDownloadAndroidZip={downloadAndroidProjectZip}
+              />
+            ) : (
+              <ContactsTab
+                contacts={contacts}
+                useRealTelLinks={useRealTelLinks}
+                prefillNewNumber={prefillNewNumber}
+                onClearPrefillNewNumber={() => setPrefillNewNumber(null)}
+                onCall={(num, name) => handleCall(num, name, false)}
+                onAddContact={handleAddContact}
+                onSelectContact={setSelectedContact}
+                onPickPhoneContacts={handlePickPhoneContacts}
+                onImportVcfClick={() => vcfInputRef.current?.click()}
+              />
+            )}
+
+            <button
+              type="button"
+              onClick={() => setVoiceSheetOpen(true)}
+              aria-label="Voice command"
+              className="absolute right-5 bottom-5 z-20 flex h-14 w-14 items-center justify-center rounded-full bg-[#0A84FF] text-white shadow-lg transition-transform duration-150 hover:brightness-105 active:scale-95"
+            >
+              <Mic className="h-6 w-6" />
+            </button>
+          </section>
+
+          <aside className="min-h-0 overflow-hidden rounded-2xl bg-white dark:bg-[#1C1C1E]">
+            <KeypadTab
+              number={dialNumber}
+              contacts={contacts}
+              useRealTelLinks={useRealTelLinks}
+              onNumberChange={setDialNumber}
+              onCall={(num, name) => handleCall(num, name, false)}
+              onVoiceClick={() => setVoiceSheetOpen(true)}
+              onSaveTypedNumber={handleSaveTypedNumber}
+            />
+          </aside>
+        </div>
+      </main>
+
+      {/* Mobile Bottom Navigation */}
+      <nav
+        aria-label="Phone navigation"
+        className="grid h-16 shrink-0 grid-cols-3 border-t border-black/10 bg-white/95 backdrop-blur-md lg:hidden dark:border-white/10 dark:bg-[#1C1C1E]/95"
+      >
+        <MobileTabButton
+          active={mobileTab === 'recents'}
+          onClick={() => setMobileTab('recents')}
+          label="Recents"
+          icon={<Clock className="h-5 w-5" />}
+        />
+        <MobileTabButton
+          active={mobileTab === 'contacts'}
+          onClick={() => setMobileTab('contacts')}
+          label="Contacts"
+          icon={<UserRound className="h-5 w-5" />}
+        />
+        <MobileTabButton
+          active={mobileTab === 'keypad'}
+          onClick={() => setMobileTab('keypad')}
+          label="Keypad"
+          icon={<Grid3x3 className="h-5 w-5" />}
+        />
+      </nav>
+
+      {/* Toast feedback */}
+      {toastMessage && (
+        <div className="fixed top-16 left-1/2 z-50 -translate-x-1/2 rounded-xl bg-black/85 px-4 py-2 text-xs font-medium text-white shadow-lg dark:bg-white/90 dark:text-black">
+          {toastMessage}
+        </div>
+      )}
+
+      {/* Offline Banner */}
+      {!isOnline && (
+        <div className="fixed bottom-20 left-4 z-40 flex items-center gap-2 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-medium text-white shadow-lg lg:bottom-5">
+          <WifiOff className="h-3.5 w-3.5" />
+          Offline — Saved contacts &amp; dialing active
+        </div>
+      )}
+
+      {/* Voice Listening Sheet */}
+      <VoiceSheet
+        open={voiceSheetOpen}
+        onClose={() => setVoiceSheetOpen(false)}
+        onResult={(alts) => setVoiceResult(parseVoiceCommand(alts, contacts))}
+      />
+
+      {/* Voice Confirmation Dialog */}
+      {voiceResult && (
+        <VoiceConfirmDialog
+          result={voiceResult}
+          useRealTelLinks={useRealTelLinks}
+          onDismiss={() => setVoiceResult(null)}
+          onConfirmCall={(num, name) => {
+            setVoiceResult(null);
+            handleCall(num, name, false);
+          }}
+        />
+      )}
+
+      {/* Contact Detail Sheet */}
+      <ContactSheet
+        contact={selectedContact}
+        useRealTelLinks={useRealTelLinks}
+        onClose={() => setSelectedContact(null)}
+        onCall={(num, name) => handleCall(num, name, false)}
+        onToggleFavorite={handleToggleFavorite}
+        onUpdate={handleUpdateContact}
+        onDelete={handleDeleteContact}
+      />
+
+      {/* Settings Sheet */}
+      <SettingsSheet
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        darkMode={darkMode}
+        onToggleDarkMode={() => setDarkMode((v) => !v)}
+        callBehavior={callBehavior}
+        onChangeCallBehavior={setCallBehavior}
+        contacts={contacts}
+        onImportContacts={handleImportContacts}
+        onClearRecents={() => setRecents([])}
+        onOpenAndroidCode={() => setShowCodeModal(true)}
+      />
+
+      {/* Android Studio Project Viewer */}
+      <AndroidCodeModal
+        open={showCodeModal}
+        onClose={() => setShowCodeModal(false)}
+      />
+
+      {/* Optional In-App Call Screen */}
+      {callSession && (
+        <InCallOverlay
+          session={callSession}
+          onAccept={() =>
+            setCallSession((curr) =>
+              curr ? { ...curr, status: 'active', connectedAt: Date.now() } : null
+            )
+          }
+          onDecline={handleEndCall}
+          onEndCall={handleEndCall}
+        />
+      )}
+    </div>
+  );
+}
+
+interface MobileTabButtonProps {
+  active: boolean;
+  onClick: () => void;
+  label: string;
+  icon: React.ReactNode;
+}
+
+function MobileTabButton({ active, onClick, label, icon }: MobileTabButtonProps) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`flex min-h-[48px] flex-col items-center justify-center gap-1 transition-colors ${
+        active
+          ? 'text-[#0A84FF]'
+          : 'text-[#8E8E93] hover:text-black dark:hover:text-white'
+      }`}
+    >
+      {icon}
+      <span className="text-[11px] font-medium leading-none">{label}</span>
+    </button>
+  );
+}

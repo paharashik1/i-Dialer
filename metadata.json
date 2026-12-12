@@ -1,0 +1,10 @@
+{
+  "name": "iDialer",
+  "description": "iOS-inspired phone dialer with Hindi and Hinglish voice commands, interactive in-call screen, and downloadable Android Studio Kotlin project.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

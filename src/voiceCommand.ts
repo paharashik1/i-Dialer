@@ -1,0 +1,389 @@
+export interface Contact {
+  id: string;
+  name: string;
+  number: string;
+  label?: string;
+  favorite?: boolean;
+}
+
+export type CallType = 'outgoing' | 'incoming' | 'missed';
+
+export interface RecentCall {
+  id: string;
+  name: string | null;
+  number: string;
+  type: CallType;
+  dateMillis: number;
+}
+
+export type VoiceResult =
+  | { kind: 'number'; number: string; spokenText: string }
+  | { kind: 'matches'; contacts: Contact[]; spokenText: string }
+  | { kind: 'no_match'; spokenText: string };
+
+const FILLER_WORDS = new Set([
+  'call', 'karo', 'kar', 'karna', 'kardo', 'do', 'de', 'dena',
+  'ko', 'phone', 'fone', 'lagao', 'laga', 'lagado', 'dial',
+  'mujhe', 'please', 'pls', 'baat', 'bat', 'hai', 'ka', 'ki', 'ke',
+  'se', 'bhai', 'ji', 'sir', 'number', 'pe', 'par', 'mein', 'me',
+  'to', 'a', 'the', 'my',
+  'कॉल', 'काल', 'करो', 'कर', 'करना', 'करदो', 'दो', 'दे', 'देना',
+  'को', 'फोन', 'फ़ोन', 'लगाओ', 'लगा', 'लगादो', 'डायल',
+  'मुझे', 'प्लीज', 'प्लीज़', 'बात', 'है', 'का', 'की', 'के',
+  'से', 'भाई', 'जी', 'सर', 'नंबर', 'पे', 'पर', 'में',
+]);
+
+const WORD_SPLIT_REGEX = /[\s,.;:!?"'()[\]{}/\\-]+/;
+
+const DEV_INDEPENDENT_VOWELS: Record<string, string> = {
+  अ: 'a',
+  आ: 'a',
+  इ: 'i',
+  ई: 'i',
+  उ: 'u',
+  ऊ: 'u',
+  ऋ: 'ri',
+  ए: 'e',
+  ऐ: 'ai',
+  ऍ: 'e',
+  ओ: 'o',
+  औ: 'au',
+  ऑ: 'o',
+};
+
+const DEV_MATRAS: Record<string, string> = {
+  '\u093E': 'a',
+  '\u093F': 'i',
+  '\u0940': 'i',
+  '\u0941': 'u',
+  '\u0942': 'u',
+  '\u0943': 'ri',
+  '\u0945': 'e',
+  '\u0947': 'e',
+  '\u0948': 'ai',
+  '\u0949': 'o',
+  '\u094B': 'o',
+  '\u094C': 'au',
+};
+
+const DEV_CONSONANTS: Record<string, string> = {
+  क: 'k',
+  ख: 'kh',
+  ग: 'g',
+  घ: 'gh',
+  ङ: 'n',
+  च: 'ch',
+  छ: 'chh',
+  ज: 'j',
+  झ: 'jh',
+  ञ: 'n',
+  ट: 't',
+  ठ: 'th',
+  ड: 'd',
+  ढ: 'dh',
+  ण: 'n',
+  त: 't',
+  थ: 'th',
+  द: 'd',
+  ध: 'dh',
+  न: 'n',
+  प: 'p',
+  फ: 'ph',
+  ब: 'b',
+  भ: 'bh',
+  म: 'm',
+  य: 'y',
+  र: 'r',
+  ल: 'l',
+  ळ: 'l',
+  व: 'v',
+  श: 'sh',
+  ष: 'sh',
+  स: 's',
+  ह: 'h',
+};
+
+const DEV_NUKTA_CONSONANTS: Record<string, string> = {
+  क: 'k',
+  ख: 'kh',
+  ग: 'g',
+  ज: 'z',
+  ड: 'r',
+  ढ: 'rh',
+  फ: 'f',
+};
+
+const DEV_VIRAMA = '\u094D';
+const DEV_NUKTA = '\u093C';
+
+function numericDigitValue(ch: string): number {
+  const code = ch.charCodeAt(0);
+  if (code >= 0x30 && code <= 0x39) return code - 0x30;
+  // Devanagari digits ०-९
+  if (code >= 0x0966 && code <= 0x096f) return code - 0x0966;
+  return -1;
+}
+
+function isDevanagariChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return code >= 0x0900 && code <= 0x097f;
+}
+
+export function extractPhoneNumber(text: string): string | null {
+  let digits = '';
+  let hasLeadingPlus = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '+' && digits.length === 0) {
+      hasLeadingPlus = true;
+    } else {
+      const val = numericDigitValue(ch);
+      if (val >= 0) {
+        digits += String(val);
+      }
+    }
+  }
+
+  if (digits.length >= 5) {
+    return hasLeadingPlus ? `+${digits}` : digits;
+  }
+  return null;
+}
+
+export function transliterateWordToLatin(word: string): string {
+  let out = '';
+  let i = 0;
+
+  while (i < word.length) {
+    const ch = word[i];
+
+    if (/[a-zA-Z0-9]/.test(ch)) {
+      out += ch.toLowerCase();
+      i++;
+      continue;
+    }
+
+    if (DEV_INDEPENDENT_VOWELS[ch]) {
+      out += DEV_INDEPENDENT_VOWELS[ch];
+      i++;
+      continue;
+    }
+
+    if (ch === '\u0902' || ch === '\u0901') {
+      out += 'n';
+      i++;
+      continue;
+    }
+    if (ch === '\u0903') {
+      out += 'h';
+      i++;
+      continue;
+    }
+
+    if (DEV_CONSONANTS[ch]) {
+      let nextIdx = i + 1;
+      let consonant = DEV_CONSONANTS[ch];
+
+      if (nextIdx < word.length && word[nextIdx] === DEV_NUKTA) {
+        consonant = DEV_NUKTA_CONSONANTS[ch] ?? consonant;
+        nextIdx++;
+      }
+      out += consonant;
+
+      if (nextIdx < word.length) {
+        const nextChar = word[nextIdx];
+        if (nextChar === DEV_VIRAMA) {
+          i = nextIdx + 1;
+        } else if (DEV_MATRAS[nextChar]) {
+          out += DEV_MATRAS[nextChar];
+          i = nextIdx + 1;
+        } else {
+          if (isDevanagariChar(nextChar)) {
+            out += 'a';
+          }
+          i = nextIdx;
+        }
+      } else {
+        i = nextIdx;
+      }
+      continue;
+    }
+
+    if (DEV_MATRAS[ch]) {
+      out += DEV_MATRAS[ch];
+    }
+    i++;
+  }
+
+  return out;
+}
+
+function consonantSkeleton(latin: string): string {
+  return latin.replace(/[^a-z]|[aeioyhu]/g, '');
+}
+
+function normalizedLevenshtein(a: string, b: string): number {
+  const maxLen = Math.max(a.length, b.length);
+  if (maxLen === 0) return 0;
+
+  let prev = Array.from({ length: b.length + 1 }, (_, idx) => idx);
+  let curr = new Array<number>(b.length + 1);
+
+  for (let i = 1; i <= a.length; i++) {
+    curr[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost);
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+
+  return prev[b.length] / maxLen;
+}
+
+function scoreSingleToken(query: string, target: string): number {
+  if (!query || !target) return 1;
+  if (query === target) return 0;
+
+  if (
+    (query.length >= 3 && target.includes(query)) ||
+    (target.length >= 3 && query.includes(target))
+  ) {
+    return 0;
+  }
+
+  const latinScore = normalizedLevenshtein(query, target);
+  const qSkel = consonantSkeleton(query);
+  const tSkel = consonantSkeleton(target);
+  const skelScore =
+    qSkel.length > 0 && tSkel.length > 0
+      ? normalizedLevenshtein(qSkel, tSkel) + 0.2
+      : 1;
+
+  return Math.min(latinScore, skelScore);
+}
+
+function scoreQueryAgainstContact(
+  queryTokens: string[],
+  contactTokens: string[],
+  contactFull: string
+): number {
+  if (queryTokens.length === 1) {
+    const q = queryTokens[0];
+    let best = Number.POSITIVE_INFINITY;
+    for (const token of contactTokens) {
+      const s = scoreSingleToken(q, token);
+      if (s < best) best = s;
+    }
+    return best;
+  }
+
+  const queryFull = queryTokens.join(' ');
+  const fullScore = scoreSingleToken(queryFull, contactFull);
+
+  let sumBest = 0;
+  for (const q of queryTokens) {
+    let bestForToken = Number.POSITIVE_INFINITY;
+    for (const c of contactTokens) {
+      const s = scoreSingleToken(q, c);
+      if (s < bestForToken) bestForToken = s;
+    }
+    sumBest += bestForToken;
+  }
+  const avgTokenScore = sumBest / queryTokens.length;
+
+  return Math.min(fullScore, avgTokenScore);
+}
+
+export function parseVoiceCommand(
+  alternatives: string[],
+  contacts: Contact[]
+): VoiceResult {
+  const cleanAlts = alternatives.map((s) => s.trim()).filter(Boolean);
+  const primarySpoken = cleanAlts[0] ?? '';
+
+  if (cleanAlts.length === 0) {
+    return { kind: 'no_match', spokenText: '' };
+  }
+
+  for (const alt of cleanAlts) {
+    const num = extractPhoneNumber(alt);
+    if (num) {
+      return { kind: 'number', number: num, spokenText: alt };
+    }
+  }
+
+  const candidateQueries = cleanAlts
+    .map((alt) => {
+      const kept = alt
+        .split(WORD_SPLIT_REGEX)
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0 && !FILLER_WORDS.has(t.toLowerCase()));
+      return kept.map((w) => transliterateWordToLatin(w)).filter(Boolean);
+    })
+    .filter((q) => q.length > 0);
+
+  if (candidateQueries.length === 0 || contacts.length === 0) {
+    return { kind: 'no_match', spokenText: primarySpoken };
+  }
+
+  const scored: Array<{ contact: Contact; score: number }> = [];
+
+  for (const contact of contacts) {
+    const contactTokens = contact.name
+      .split(WORD_SPLIT_REGEX)
+      .map((w) => transliterateWordToLatin(w))
+      .filter(Boolean);
+
+    if (contactTokens.length === 0) continue;
+    const contactFull = contactTokens.join(' ');
+
+    let bestForContact = Number.POSITIVE_INFINITY;
+    for (const qTokens of candidateQueries) {
+      const score = scoreQueryAgainstContact(qTokens, contactTokens, contactFull);
+      if (score < bestForContact) {
+        bestForContact = score;
+      }
+    }
+
+    if (bestForContact <= 0.34) {
+      scored.push({ contact, score: bestForContact });
+    }
+  }
+
+  if (scored.length === 0) {
+    return { kind: 'no_match', spokenText: primarySpoken };
+  }
+
+  scored.sort(
+    (a, b) =>
+      a.score - b.score || a.contact.name.toLowerCase().localeCompare(b.contact.name.toLowerCase())
+  );
+
+  const bestScore = scored[0].score;
+  const topContacts = scored
+    .filter((item) => item.score <= bestScore + 0.15)
+    .slice(0, 4)
+    .map((item) => item.contact);
+
+  return { kind: 'matches', contacts: topContacts, spokenText: primarySpoken };
+}
+
+export function formatRelativeTime(dateMillis: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - dateMillis) / 1000));
+  if (diffSec < 60) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay === 1) return 'Yesterday';
+  if (diffDay < 7) return `${diffDay}d ago`;
+  return new Date(dateMillis).toLocaleDateString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+  });
+}
