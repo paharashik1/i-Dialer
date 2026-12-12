@@ -49,11 +49,11 @@ function setCachedAudio(key: string, buf: Buffer): void {
 function getStylePrompt(tone: string): string {
   switch (tone) {
     case 'calling':
-      return 'Warm, reassuring, natural conversational AI voice assistant like ChatGPT voice mode, smooth friendly cadence';
+      return 'Warm, polite Indian English accent with a natural contemporary Indian tone, reassuring and smooth conversational AI voice like ChatGPT voice mode';
     case 'calm':
-      return 'Calm, gentle, empathetic conversational AI voice assistant like ChatGPT voice mode, natural relaxed human tone';
+      return 'Calm, gentle, friendly Indian English accent with a natural Indian conversational tone, relaxed human rhythm like ChatGPT voice mode';
     default:
-      return 'Warm, expressive, friendly conversational AI voice assistant like ChatGPT voice mode, clear natural human intonation and smooth pacing';
+      return 'Warm, expressive, natural Indian English accent with a friendly contemporary Indian conversational tone, clear intonation and smooth ChatGPT-like human pacing';
   }
 }
 

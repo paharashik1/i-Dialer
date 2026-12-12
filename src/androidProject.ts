@@ -4561,9 +4561,9 @@ class MainActivity : ComponentActivity() {
             val online = isNetworkConnected()
             val available = engine.voices.orEmpty()
             val preferredNames = when (persona) {
-                "Sol" -> listOf("en-in-x-end-network", "en-in-x-ahp-network", "en-us-x-iob-network", "en-gb-x-gbb-network", "en-in-x-end-local", "en-us-x-iob-local")
-                "Cove" -> listOf("en-in-x-cxx-network", "en-in-x-eef-network", "en-us-x-iom-network", "en-us-x-iol-network", "en-gb-x-gbd-network", "en-in-x-cxx-local", "en-us-x-iom-local")
-                else -> listOf("en-in-x-enc-network", "en-in-x-ene-network", "en-us-x-tpf-network", "en-us-x-sfg-network", "en-gb-x-gba-network", "en-in-x-enc-local", "en-in-x-ene-local")
+                "Sol" -> listOf("en-in-x-end-network", "en-in-x-ahp-network", "en-in-x-end-local", "en-in-x-ahp-local", "en-in-x-ene-network")
+                "Cove" -> listOf("en-in-x-cxx-network", "en-in-x-eef-network", "en-in-x-cxx-local", "en-in-x-eef-local", "en-in-x-end-network")
+                else -> listOf("en-in-x-enc-network", "en-in-x-ene-network", "en-in-x-enc-local", "en-in-x-ene-local", "en-in-x-ahp-network")
             }
 
             var bestVoice: Voice? = null
@@ -4581,13 +4581,14 @@ class MainActivity : ComponentActivity() {
 
                 val exactIdx = preferredNames.indexOfFirst { n.contains(it) }
                 if (exactIdx >= 0) {
-                    score += 120 - (exactIdx * 10)
+                    score += 130 - (exactIdx * 12)
                 }
 
-                if (loc.country.equals("IN", ignoreCase = true)) score += 48
-                else if (loc.country.equals("US", ignoreCase = true)) score += 40
-                else if (loc.country.equals("GB", ignoreCase = true)) score += 34
-                else score += 10
+                // Strictly prioritize authentic Indian English (en-IN) accent over US/UK accents
+                if (loc.country.equals("IN", ignoreCase = true) || n.startsWith("en-in")) score += 120
+                else if (loc.country.equals("GB", ignoreCase = true)) score += 26
+                else if (loc.country.equals("US", ignoreCase = true)) score += 18
+                else score += 8
 
                 when {
                     v.quality >= Voice.QUALITY_VERY_HIGH -> score += 52
@@ -4937,7 +4938,7 @@ class MainActivity : ComponentActivity() {
             speakingIndex = -1,
             bgListeningActive = false
         )
-        speakPrompt("Sure, calling \$spokenLabel.", "DO_CALL", isCallingAnnouncement = true)
+        speakPrompt("Calling \$spokenLabel now.", "DO_CALL", isCallingAnnouncement = true)
     }
 
     private fun handleInitialVoiceResult(spoken: List<String>) {
@@ -4954,7 +4955,7 @@ class MainActivity : ComponentActivity() {
 
         when (parsed) {
             is VoiceResult.NoMatch -> {
-                speakPrompt("Hmm, I couldn't find that contact. Try saying the name again.", "INFO_ONLY")
+                speakPrompt("Sorry, I couldn't find that contact. Please say the name once more.", "INFO_ONLY")
             }
             is VoiceResult.Number -> {
                 val chunks = listOf(
@@ -4963,7 +4964,7 @@ class MainActivity : ComponentActivity() {
                 )
                 speakChunksWithBackgroundListening(
                     chunks,
-                    "\${parsed.number} — Should I dial this number?"
+                    "\${parsed.number} — Kya is number par call karna hai?"
                 )
             }
             is VoiceResult.Matches -> {
@@ -4975,7 +4976,7 @@ class MainActivity : ComponentActivity() {
                     )
                     speakChunksWithBackgroundListening(
                         chunks,
-                        "I found \$engName. Should I call them?"
+                        "I found \$engName — Kya inhe call karoon?"
                     )
                 } else {
                     val nameList = parsed.contacts.map { toEnglishScript(it.name) }
@@ -4992,7 +4993,7 @@ class MainActivity : ComponentActivity() {
                     }
                     speakChunksWithBackgroundListening(
                         chunks,
-                        "\${nameList.joinToString(", ")} — Who would you like to call?"
+                        "\${nameList.joinToString(", ")} — Aap kisko call karna chahte hain?"
                     )
                 }
             }

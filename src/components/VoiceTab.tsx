@@ -104,16 +104,17 @@ function pickBestNaturalWebVoice(): SpeechSynthesisVoice | null {
     if (!lang.startsWith('en')) continue;
 
     let score = 0;
-    if (lang === 'en-in' || lang.startsWith('en-in')) score += 45;
-    else if (lang === 'en-us') score += 40;
-    else if (lang === 'en-gb') score += 35;
+    if (lang === 'en-in' || lang.startsWith('en-in')) score += 110;
+    else if (lang === 'en-gb') score += 30;
+    else if (lang === 'en-us') score += 20;
     else score += 10;
 
-    if (name.includes('natural') || name.includes('neural') || name.includes('online')) score += 50;
-    if (name.includes('neerja') || name.includes('aria') || name.includes('jenny') || name.includes('ava') || name.includes('samantha')) score += 42;
+    if (name.includes('india')) score += 45;
+    if (name.includes('natural') || name.includes('neural') || name.includes('online')) score += 45;
+    if (name.includes('neerja') || name.includes('prabhat') || name.includes('rishi') || name.includes('isha') || name.includes('kavya') || name.includes('veena')) score += 50;
     if (name.includes('google')) score += 34;
-    if (name.includes('enhanced') || name.includes('premium')) score += 26;
-    if (name.includes('espeak') || name.includes('compact') || name.includes('legacy')) score -= 40;
+    if (name.includes('enhanced') || name.includes('premium')) score += 24;
+    if (name.includes('espeak') || name.includes('compact') || name.includes('legacy')) score -= 45;
 
     if (score > bestScore) {
       bestScore = score;
@@ -529,7 +530,7 @@ export function VoiceOverlay({
     setInterimEnglish('');
     setStatusNote(null);
     setCallingBanner(callMsg);
-    speakThen(`Sure, calling ${spokenLabel}.`, mySession, 'calling', 'calling', () => {
+    speakThen(`Calling ${spokenLabel} now.`, mySession, 'calling', 'calling', () => {
       setStage('idle');
       setCallingBanner(null);
       onClose();
@@ -864,7 +865,7 @@ export function VoiceOverlay({
 
     if (parsed.kind === 'no_match') {
       speakThen(
-        "Hmm, I couldn't find that contact. Try saying the name again.",
+        "Sorry, I couldn't find that contact. Please say the name once more.",
         expectedSession,
         'speaking_prompt',
         'calm',
@@ -882,7 +883,7 @@ export function VoiceOverlay({
       ];
       speakChunksWithBackgroundListening(
         chunks,
-        `${parsed.number} — Should I dial this number?`,
+        `${parsed.number} — Kya is number par call karna hai?`,
         expectedSession
       );
       return;
@@ -896,13 +897,13 @@ export function VoiceOverlay({
       ];
       speakChunksWithBackgroundListening(
         chunks,
-        `I found ${targetName}. Should I call them?`,
+        `I found ${targetName} — Kya inhe call karoon?`,
         expectedSession
       );
       return;
     }
 
-    // Multiple matches: speak every contact name naturally like ChatGPT Voice, then ask who to call
+    // Multiple matches: speak every contact name naturally in Indian English tone, then ask who to call
     const nameList = parsed.contacts.map((c) => toEnglishScript(c.name));
     const chunks: SpeechChunk[] = [
       ...nameList.map((n, idx) => ({
@@ -918,7 +919,7 @@ export function VoiceOverlay({
     ];
     speakChunksWithBackgroundListening(
       chunks,
-      `${nameList.join(', ')} — Who would you like to call?`,
+      `${nameList.join(', ')} — Aap kisko call karna chahte hain?`,
       expectedSession
     );
   };
