@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Mic, Phone, RotateCcw, Send, Volume2, X } from 'lucide-react';
 import {
+  isLikelyTtsPromptEcho,
   parseVoiceCommand,
   parseVoiceConfirmation,
   toEnglishScript,
@@ -65,8 +66,14 @@ type VoiceStage =
   | 'idle'
   | 'listening_command'
   | 'speaking_prompt'
+  | 'speaking_and_listening'
   | 'listening_confirm'
   | 'calling';
+
+interface SpeechChunk {
+  text: string;
+  contactIndex: number; // -1 for question/prompt chunk
+}
 
 interface VoiceOverlayProps {
   open: boolean;
@@ -93,13 +100,19 @@ export function VoiceOverlay({
   const [callingBanner, setCallingBanner] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [pendingResult, setPendingResult] = useState<VoiceResult | null>(null);
+  const [speakingIndex, setSpeakingIndex] = useState<number>(-1);
+  const [bgListeningActive, setBgListeningActive] = useState(false);
   const [typedInput, setTypedInput] = useState('');
 
   const recRef = useRef<SpeechRecognitionLike | null>(null);
   const sessionIdRef = useRef(0);
   const timersRef = useRef<number[]>([]);
   const confirmRetryRef = useRef(0);
+  const bgRestartCountRef = useRef(0);
   const pendingRef = useRef<VoiceResult | null>(null);
+  const isTtsSpeakingRef = useRef(false);
+  const activeSpokenIndexRef = useRef(-1);
+  const activeChunkStartedAtRef = useRef(0);
 
   pendingRef.current = pendingResult;
 
@@ -117,15 +130,26 @@ export function VoiceOverlay({
     return id;
   };
 
-  const stopAll = () => {
-    sessionIdRef.current += 1;
-    clearTimers();
-    try {
-      recRef.current?.stop();
-    } catch {
-      // Ignore
-    }
+  const stopRecognitionOnly = () => {
+    const rec = recRef.current;
     recRef.current = null;
+    setBgListeningActive(false);
+    if (rec) {
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.stop();
+      } catch {
+        // Ignore
+      }
+    }
+  };
+
+  const stopTtsOnly = () => {
+    isTtsSpeakingRef.current = false;
+    activeSpokenIndexRef.current = -1;
+    setSpeakingIndex(-1);
     try {
       window.speechSynthesis?.cancel();
     } catch {
@@ -133,8 +157,16 @@ export function VoiceOverlay({
     }
   };
 
+  const stopAll = () => {
+    sessionIdRef.current += 1;
+    clearTimers();
+    stopRecognitionOnly();
+    stopTtsOnly();
+  };
+
   const resetUiState = () => {
     confirmRetryRef.current = 0;
+    bgRestartCountRef.current = 0;
     setPendingResult(null);
     pendingRef.current = null;
     setHeardEnglish('');
@@ -143,6 +175,8 @@ export function VoiceOverlay({
     setPromptText('');
     setCallingBanner(null);
     setStatusNote(null);
+    setSpeakingIndex(-1);
+    setBgListeningActive(false);
     setTypedInput('');
   };
 
@@ -150,7 +184,7 @@ export function VoiceOverlay({
   useEffect(() => {
     if (open && listenToken > 0) {
       resetUiState();
-      startListening('command');
+      startCommandListening();
     } else if (!open) {
       stopAll();
       setStage('idle');
@@ -165,19 +199,16 @@ export function VoiceOverlay({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const speakThen = (
+  const speakSingleUtterance = (
     message: string,
     expectedSession: number,
-    nextStage: 'speaking_prompt' | 'calling',
+    isCallingAnnouncement: boolean,
     onDone: () => void
   ) => {
-    setPromptText(message);
-    setStage(nextStage);
-
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       schedule(() => {
         if (sessionIdRef.current === expectedSession) onDone();
-      }, nextStage === 'calling' ? 700 : 850);
+      }, isCallingAnnouncement ? 750 : 900);
       return;
     }
 
@@ -195,16 +226,14 @@ export function VoiceOverlay({
         if (finished) return;
         finished = true;
         if (sessionIdRef.current !== expectedSession) return;
-        const postDelay = nextStage === 'calling' ? 160 : 260;
         schedule(() => {
           if (sessionIdRef.current === expectedSession) onDone();
-        }, postDelay);
+        }, isCallingAnnouncement ? 180 : 160);
       };
 
-      const fallbackMs =
-        nextStage === 'calling'
-          ? Math.min(2800, Math.max(1200, message.length * 80 + 500))
-          : Math.min(9000, Math.max(2200, message.length * 85 + 900));
+      const fallbackMs = isCallingAnnouncement
+        ? Math.min(2800, Math.max(1200, message.length * 80 + 500))
+        : Math.min(4500, Math.max(1200, message.length * 90 + 700));
       const fallbackId = schedule(finish, fallbackMs);
 
       utter.onend = () => {
@@ -224,13 +253,36 @@ export function VoiceOverlay({
     }
   };
 
-  const announceAndCall = (number: string, name: string | null, expectedSession: number) => {
+  const speakThen = (
+    message: string,
+    expectedSession: number,
+    nextStage: 'speaking_prompt' | 'calling',
+    onDone: () => void
+  ) => {
+    stopRecognitionOnly();
+    setPromptText(message);
+    setStage(nextStage);
+    isTtsSpeakingRef.current = true;
+    activeSpokenIndexRef.current = -1;
+    setSpeakingIndex(-1);
+
+    speakSingleUtterance(message, expectedSession, nextStage === 'calling', () => {
+      isTtsSpeakingRef.current = false;
+      onDone();
+    });
+  };
+
+  const announceAndCall = (number: string, name: string | null) => {
+    stopAll();
+    const mySession = sessionIdRef.current;
     const label = name ? toEnglishScript(name) : number;
     const callMsg = `Calling ${label}`;
     setPendingResult(null);
     pendingRef.current = null;
+    setInterimEnglish('');
+    setStatusNote(null);
     setCallingBanner(callMsg);
-    speakThen(callMsg, expectedSession, 'calling', () => {
+    speakThen(callMsg, mySession, 'calling', () => {
       setStage('idle');
       setCallingBanner(null);
       onClose();
@@ -238,16 +290,51 @@ export function VoiceOverlay({
     });
   };
 
-  const startListening = (mode: 'command' | 'confirm') => {
-    const mySession = ++sessionIdRef.current;
-    clearTimers();
-    try {
-      recRef.current?.stop();
-    } catch {
-      // Ignore
-    }
-    recRef.current = null;
+  // Speaks each result name one by one + asks who to call, while background listening stays ON for barge-in
+  const speakChunksWithBackgroundListening = (
+    chunks: SpeechChunk[],
+    displayPrompt: string,
+    expectedSession: number
+  ) => {
+    setPromptText(displayPrompt);
+    setStage('speaking_and_listening');
+    bgRestartCountRef.current = 0;
+    isTtsSpeakingRef.current = true;
 
+    // Start background listening concurrently so user can speak mid-speech ("bolte bolte") or after
+    startBackgroundConfirmListening(expectedSession);
+
+    const playChunk = (idx: number) => {
+      if (sessionIdRef.current !== expectedSession) return;
+      if (idx >= chunks.length) {
+        isTtsSpeakingRef.current = false;
+        activeSpokenIndexRef.current = -1;
+        setSpeakingIndex(-1);
+        setStage('listening_confirm');
+        // Ensure background listening is still running after TTS completes
+        if (!recRef.current) {
+          startBackgroundConfirmListening(expectedSession);
+        }
+        return;
+      }
+
+      const chunk = chunks[idx];
+      activeSpokenIndexRef.current = chunk.contactIndex;
+      activeChunkStartedAtRef.current = Date.now();
+      setSpeakingIndex(chunk.contactIndex);
+
+      speakSingleUtterance(chunk.text, expectedSession, false, () => {
+        if (sessionIdRef.current !== expectedSession) return;
+        playChunk(idx + 1);
+      });
+    };
+
+    playChunk(0);
+  };
+
+  const startCommandListening = () => {
+    stopAll();
+    const mySession = sessionIdRef.current;
     setStatusNote(null);
     setInterimEnglish('');
 
@@ -283,24 +370,17 @@ export function VoiceOverlay({
         }
         if (latest.isFinal && alts.length > 0 && !handled) {
           handled = true;
-          try {
-            rec.stop();
-          } catch {
-            // Ignore
-          }
+          stopRecognitionOnly();
           schedule(() => {
             if (mySession !== sessionIdRef.current) return;
-            if (mode === 'command') {
-              handleInitialAlternatives(alts, mySession);
-            } else {
-              handleConfirmAlternatives(alts, mySession);
-            }
-          }, 240);
+            handleInitialAlternatives(alts, mySession);
+          }, 200);
         }
       };
 
       rec.onerror = (ev) => {
         if (mySession !== sessionIdRef.current || handled) return;
+        stopRecognitionOnly();
         setStage('idle');
         if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
           setStatusNote('Microphone permission allow karo, ya neeche type karo.');
@@ -313,28 +393,196 @@ export function VoiceOverlay({
 
       rec.onend = () => {
         if (mySession !== sessionIdRef.current || handled) return;
+        stopRecognitionOnly();
         const cleaned = lastTranscript.trim();
         if (cleaned) {
           handled = true;
           schedule(() => {
             if (mySession !== sessionIdRef.current) return;
-            if (mode === 'command') {
-              handleInitialAlternatives([cleaned], mySession);
-            } else {
-              handleConfirmAlternatives([cleaned], mySession);
-            }
-          }, 220);
+            handleInitialAlternatives([cleaned], mySession);
+          }, 180);
         } else {
           setStage('idle');
         }
       };
 
       recRef.current = rec;
-      setStage(mode === 'command' ? 'listening_command' : 'listening_confirm');
+      setStage('listening_command');
       rec.start();
     } catch {
       setStage('idle');
       setStatusNote('Mic start nahi ho paaya — Mic tap karo ya neeche likho.');
+    }
+  };
+
+  const startBackgroundConfirmListening = (expectedSession: number) => {
+    if (sessionIdRef.current !== expectedSession) return;
+    stopRecognitionOnly();
+
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      if (!isTtsSpeakingRef.current) {
+        setStage('idle');
+        setStatusNote('Is browser me mic voice API nahi hai — neeche naam likh kar confirm karo.');
+      }
+      return;
+    }
+
+    let resolved = false;
+    let lastTranscript = '';
+
+    try {
+      const rec = new Ctor();
+      rec.lang = 'hi-IN';
+      rec.maxAlternatives = 5;
+      rec.interimResults = true;
+      rec.continuous = true;
+
+      const evaluateCandidate = (alts: string[], isFinal: boolean) => {
+        if (resolved || sessionIdRef.current !== expectedSession) return;
+        const currentPending = pendingRef.current;
+        if (!currentPending || currentPending.kind === 'no_match') return;
+
+        const outcome = parseVoiceConfirmation(alts, currentPending);
+        const speakingNow = isTtsSpeakingRef.current;
+
+        if (outcome.kind === 'cancel') {
+          if (speakingNow && isLikelyTtsPromptEcho(alts, currentPending, -1, 0, -1)) return;
+          resolved = true;
+          stopAll();
+          const nextSession = sessionIdRef.current;
+          setReplyEnglish(outcome.heardEnglish);
+          setPendingResult(null);
+          pendingRef.current = null;
+          speakThen('Cancelled.', nextSession, 'speaking_prompt', () => {
+            setStage('idle');
+            onClose();
+          });
+          return;
+        }
+
+        if (outcome.kind === 'call') {
+          if (speakingNow) {
+            const ageMs = Date.now() - activeChunkStartedAtRef.current;
+            if (
+              isLikelyTtsPromptEcho(
+                alts,
+                currentPending,
+                activeSpokenIndexRef.current,
+                ageMs,
+                outcome.matchedIndex
+              )
+            ) {
+              return;
+            }
+          }
+          // Immediate barge-in or post-speech match! Stop TTS, show "Calling <Name>" and dial.
+          resolved = true;
+          setReplyEnglish(outcome.heardEnglish);
+          announceAndCall(outcome.number, outcome.name);
+          return;
+        }
+
+        // Only complain about unclear reply once TTS has finished and user gave a final utterance
+        if (isFinal && !speakingNow) {
+          const lower = alts.join(' ').toLowerCase();
+          if (
+            lower.includes('who would you like') ||
+            lower.includes('would you like to call') ||
+            lower.includes('call this number')
+          ) {
+            return;
+          }
+          setReplyEnglish(outcome.heardEnglish);
+          if (confirmRetryRef.current < 1) {
+            confirmRetryRef.current += 1;
+            setStatusNote(
+              `Samajh nahi aaya ("${outcome.heardEnglish || 'nothing'}"). Kisko call karna hai? Naam bolo…`
+            );
+          }
+        }
+      };
+
+      rec.onresult = (event) => {
+        if (sessionIdRef.current !== expectedSession || resolved) return;
+        const latest = event.results[event.results.length - 1];
+        if (!latest) return;
+        const alts: string[] = [];
+        for (let i = 0; i < latest.length; i++) {
+          const t = latest[i]?.transcript?.trim();
+          if (t) alts.push(t);
+        }
+        if (alts[0]) {
+          lastTranscript = alts[0];
+          setInterimEnglish(toEnglishScript(alts[0]));
+        }
+        if (alts.length > 0) {
+          evaluateCandidate(alts, latest.isFinal);
+        }
+      };
+
+      rec.onerror = (ev) => {
+        if (sessionIdRef.current !== expectedSession || resolved) return;
+        stopRecognitionOnly();
+        if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+          if (!isTtsSpeakingRef.current) setStage('idle');
+          setStatusNote('Microphone permission allow karo, ya contact par tap karo.');
+          return;
+        }
+        // Auto-restart background listening seamlessly if TTS is still speaking or user hasn't replied yet
+        if (
+          (isTtsSpeakingRef.current || bgRestartCountRef.current < 3) &&
+          pendingRef.current &&
+          pendingRef.current.kind !== 'no_match'
+        ) {
+          if (!isTtsSpeakingRef.current) bgRestartCountRef.current += 1;
+          schedule(() => {
+            if (sessionIdRef.current === expectedSession && !resolved) {
+              startBackgroundConfirmListening(expectedSession);
+            }
+          }, 260);
+        } else if (!isTtsSpeakingRef.current) {
+          setStage('idle');
+          setStatusNote('Mic tap karke naam bolo ya contact par tap karo.');
+        }
+      };
+
+      rec.onend = () => {
+        if (sessionIdRef.current !== expectedSession || resolved) return;
+        stopRecognitionOnly();
+        const cleaned = lastTranscript.trim();
+        if (cleaned) {
+          lastTranscript = '';
+          evaluateCandidate([cleaned], true);
+          if (resolved || sessionIdRef.current !== expectedSession) return;
+        }
+        if (
+          (isTtsSpeakingRef.current || bgRestartCountRef.current < 3) &&
+          pendingRef.current &&
+          pendingRef.current.kind !== 'no_match'
+        ) {
+          if (!isTtsSpeakingRef.current) bgRestartCountRef.current += 1;
+          schedule(() => {
+            if (sessionIdRef.current === expectedSession && !resolved) {
+              startBackgroundConfirmListening(expectedSession);
+            }
+          }, 220);
+        } else if (!isTtsSpeakingRef.current) {
+          setStage('idle');
+        }
+      };
+
+      recRef.current = rec;
+      setBgListeningActive(true);
+      if (!isTtsSpeakingRef.current) {
+        setStage('listening_confirm');
+      }
+      rec.start();
+    } catch {
+      setBgListeningActive(false);
+      if (!isTtsSpeakingRef.current) {
+        setStage('idle');
+      }
     }
   };
 
@@ -359,30 +607,46 @@ export function VoiceOverlay({
     }
 
     if (parsed.kind === 'number') {
-      speakThen(`${parsed.number}.`, expectedSession, 'speaking_prompt', () => {
-        startListening('confirm');
-      });
+      const chunks: SpeechChunk[] = [
+        { text: parsed.number, contactIndex: 0 },
+        { text: 'Would you like to call this number?', contactIndex: -1 },
+      ];
+      speakChunksWithBackgroundListening(
+        chunks,
+        `${parsed.number} — Kya is number par call karna chahte hain?`,
+        expectedSession
+      );
       return;
     }
 
-    // Speak ONLY the matched names (position + name when multiple, just the name when 1)
     if (parsed.contacts.length === 1) {
       const targetName = toEnglishScript(parsed.contacts[0].name);
-      speakThen(`${targetName}.`, expectedSession, 'speaking_prompt', () => {
-        startListening('confirm');
-      });
+      const chunks: SpeechChunk[] = [
+        { text: targetName, contactIndex: 0 },
+        { text: `Would you like to call ${targetName}?`, contactIndex: -1 },
+      ];
+      speakChunksWithBackgroundListening(
+        chunks,
+        `${targetName} — Kya inhe call karna chahte hain? Naam ya "Haan" bolo`,
+        expectedSession
+      );
       return;
     }
 
-    const namesOnlySpeech = parsed.contacts
-      .map((c, idx) => `${idx + 1}, ${toEnglishScript(c.name)}`)
-      .join('. ');
-    speakThen(`${namesOnlySpeech}.`, expectedSession, 'speaking_prompt', () => {
-      startListening('confirm');
-    });
+    // Multiple matches: speak every contact name, then ask who the user wants to call
+    const nameList = parsed.contacts.map((c) => toEnglishScript(c.name));
+    const chunks: SpeechChunk[] = [
+      ...nameList.map((n, idx) => ({ text: n, contactIndex: idx })),
+      { text: 'Who would you like to call?', contactIndex: -1 },
+    ];
+    speakChunksWithBackgroundListening(
+      chunks,
+      `${nameList.join(', ')} — Aap kisko call karna chahte hain?`,
+      expectedSession
+    );
   };
 
-  const handleConfirmAlternatives = (alts: string[], expectedSession: number) => {
+  const handleManualConfirmAlternatives = (alts: string[], expectedSession: number) => {
     const currentPending = pendingRef.current;
     if (!currentPending || currentPending.kind === 'no_match') {
       setStage('idle');
@@ -404,24 +668,13 @@ export function VoiceOverlay({
     }
 
     if (outcome.kind === 'call') {
-      announceAndCall(outcome.number, outcome.name, expectedSession);
-      return;
-    }
-
-    if (confirmRetryRef.current < 1) {
-      confirmRetryRef.current += 1;
-      setStatusNote(
-        `Reply clear nahi tha ("${outcome.heardEnglish || 'nothing'}"). Dobara sun raha hoon…`
-      );
-      speakThen('Please say the name or number.', expectedSession, 'speaking_prompt', () => {
-        startListening('confirm');
-      });
+      announceAndCall(outcome.number, outcome.name);
       return;
     }
 
     setStage('idle');
     setStatusNote(
-      `Reply clear nahi tha ("${outcome.heardEnglish || 'nothing heard'}"). Mic tap karke naam ya position number bolo.`
+      `Reply clear nahi tha ("${outcome.heardEnglish || 'nothing'}"). Contact ka naam ya number (1, 2…) bolo.`
     );
   };
 
@@ -445,9 +698,9 @@ export function VoiceOverlay({
     unlockVoiceSpeech();
     setTypedInput('');
     stopAll();
-    const mySession = ++sessionIdRef.current;
+    const mySession = sessionIdRef.current;
     if (pendingRef.current && pendingRef.current.kind !== 'no_match') {
-      handleConfirmAlternatives([cleaned], mySession);
+      handleManualConfirmAlternatives([cleaned], mySession);
     } else {
       handleInitialAlternatives([cleaned], mySession);
     }
@@ -455,7 +708,10 @@ export function VoiceOverlay({
 
   if (!open) return null;
 
-  const isListening = stage === 'listening_command' || stage === 'listening_confirm';
+  const isListening =
+    stage === 'listening_command' ||
+    stage === 'listening_confirm' ||
+    stage === 'speaking_and_listening';
 
   return (
     <div
@@ -478,7 +734,7 @@ export function VoiceOverlay({
                 onClick={() => {
                   unlockVoiceSpeech();
                   resetUiState();
-                  startListening('command');
+                  startCommandListening();
                 }}
                 className="flex items-center gap-1 rounded-full px-2.5 py-1.5 text-xs font-semibold text-[#0A84FF] hover:bg-[#0A84FF]/10"
               >
@@ -515,7 +771,9 @@ export function VoiceOverlay({
                   className={`voice-mic-glow-ring pointer-events-none absolute inset-0 rounded-full blur-md ${
                     stage === 'calling' || stage === 'speaking_prompt'
                       ? 'bg-[#34C759]'
-                      : 'bg-[#0A84FF]'
+                      : stage === 'speaking_and_listening'
+                        ? 'bg-[#FF3B30]'
+                        : 'bg-[#0A84FF]'
                   }`}
                 />
               )}
@@ -524,13 +782,25 @@ export function VoiceOverlay({
                 onClick={() => {
                   unlockVoiceSpeech();
                   if (stage === 'calling') return;
+                  if (stage === 'speaking_and_listening') {
+                    // Stop reading out names and keep listening right away
+                    stopTtsOnly();
+                    setStage('listening_confirm');
+                    if (!recRef.current) {
+                      bgRestartCountRef.current = 0;
+                      startBackgroundConfirmListening(sessionIdRef.current);
+                    }
+                    return;
+                  }
                   if (isListening || stage === 'speaking_prompt') {
                     stopAll();
                     setStage('idle');
                   } else if (pendingResult && pendingResult.kind !== 'no_match') {
-                    startListening('confirm');
+                    bgRestartCountRef.current = 0;
+                    const s = ++sessionIdRef.current;
+                    startBackgroundConfirmListening(s);
                   } else {
-                    startListening('command');
+                    startCommandListening();
                   }
                 }}
                 aria-label={isListening ? 'Stop listening' : 'Listen now'}
@@ -554,14 +824,23 @@ export function VoiceOverlay({
 
             <p className="mt-3.5 text-base font-semibold text-black dark:text-white">
               {stage === 'listening_command' && 'Sun raha hoon… naam ya number bolo'}
-              {stage === 'speaking_prompt' && 'Naam bol raha hoon…'}
-              {stage === 'listening_confirm' && 'Confirm karo… naam ya position number bolo'}
+              {stage === 'speaking_prompt' && 'Bol raha hoon…'}
+              {stage === 'speaking_and_listening' &&
+                'Naam bol raha hoon · Mic ON hai, beech me bhi naam bolo'}
+              {stage === 'listening_confirm' && 'Kisko call karna hai? Naam bolo…'}
               {stage === 'calling' && (callingBanner ?? 'Calling…')}
               {stage === 'idle' &&
                 (pendingResult && pendingResult.kind !== 'no_match'
-                  ? 'Mic tap karke naam ya number confirm karo'
+                  ? 'Mic tap karke contact ka naam bolo'
                   : 'Mic tap karke dobara bolo')}
             </p>
+
+            {bgListeningActive &&
+              (stage === 'speaking_and_listening' || stage === 'listening_confirm') && (
+                <p className="mt-1 text-xs font-semibold text-[#FF3B30]">
+                  Background Listening ON
+                </p>
+              )}
 
             {interimEnglish && isListening && (
               <p className="mt-2 rounded-lg bg-[#0A84FF]/12 px-3 py-1 text-sm font-medium text-[#0A84FF]">
@@ -569,9 +848,9 @@ export function VoiceOverlay({
               </p>
             )}
 
-            {heardEnglish && !isListening && stage !== 'calling' && (
+            {heardEnglish && stage !== 'listening_command' && stage !== 'calling' && (
               <p className="mt-1.5 text-xs text-[#8E8E93]">
-                Heard:{' '}
+                Searched:{' '}
                 <span className="font-medium text-black dark:text-white">
                   &ldquo;{heardEnglish}&rdquo;
                 </span>
@@ -633,8 +912,7 @@ export function VoiceOverlay({
                         type="button"
                         onClick={() => {
                           unlockVoiceSpeech();
-                          const s = ++sessionIdRef.current;
-                          announceAndCall(pendingResult.number, null, s);
+                          announceAndCall(pendingResult.number, null);
                         }}
                         className="flex items-center justify-center gap-1.5 rounded-xl bg-[#34C759] py-2.5 text-sm font-semibold text-white"
                       >
@@ -650,9 +928,16 @@ export function VoiceOverlay({
                 <div className="overflow-hidden rounded-2xl bg-white dark:bg-[#2C2C2E]">
                   {pendingResult.contacts.map((c, idx) => {
                     const engName = toEnglishScript(c.name);
+                    const isBeingSpoken = speakingIndex === idx;
                     const rowContent = (
                       <>
-                        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#0A84FF]/15 font-mono text-sm font-bold text-[#0A84FF]">
+                        <div
+                          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full font-mono text-sm font-bold transition-colors ${
+                            isBeingSpoken
+                              ? 'bg-[#34C759] text-white'
+                              : 'bg-[#0A84FF]/15 text-[#0A84FF]'
+                          }`}
+                        >
                           {idx + 1}
                         </div>
                         <div className="min-w-0 flex-1">
@@ -670,7 +955,12 @@ export function VoiceOverlay({
                     );
 
                     return (
-                      <div key={c.id}>
+                      <div
+                        key={c.id}
+                        className={
+                          isBeingSpoken ? 'bg-[#34C759]/10 dark:bg-[#34C759]/15' : undefined
+                        }
+                      >
                         {useRealTelLinks ? (
                           <a
                             href={`tel:${c.number.replace(/[^\d+*#]/g, '')}`}
@@ -687,8 +977,7 @@ export function VoiceOverlay({
                             type="button"
                             onClick={() => {
                               unlockVoiceSpeech();
-                              const s = ++sessionIdRef.current;
-                              announceAndCall(c.number, c.name, s);
+                              announceAndCall(c.number, c.name);
                             }}
                             className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-black/5 dark:hover:bg-white/5"
                           >

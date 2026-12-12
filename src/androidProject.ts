@@ -160,10 +160,14 @@ dependencies {
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
     <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <queries>
         <intent>
             <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
         </intent>
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
@@ -951,7 +955,12 @@ fun toEnglishScript(text: String): String {
 }
 
 sealed class VoiceConfirmOutcome {
-    data class Call(val number: String, val name: String?, val heardEnglish: String) : VoiceConfirmOutcome()
+    data class Call(
+        val number: String,
+        val name: String?,
+        val matchedIndex: Int,
+        val heardEnglish: String
+    ) : VoiceConfirmOutcome()
     data class Cancel(val heardEnglish: String) : VoiceConfirmOutcome()
     data class Unclear(val heardEnglish: String) : VoiceConfirmOutcome()
 }
@@ -977,7 +986,14 @@ private val CHOICE_WORD_GROUPS = listOf(
 
 private val LAST_WORDS = setOf("last", "aakhiri", "akhiri", "aakhri", "akhri", "आखिरी", "लास्ट")
 
-private fun pickBestContactByName(cleanAlts: List<String>, candidates: List<Contact>): Contact? {
+private data class RankedContactMatch(
+    val contact: Contact,
+    val index: Int,
+    val score: Double,
+    val fullDist: Double
+)
+
+private fun pickBestContactByName(cleanAlts: List<String>, candidates: List<Contact>): Pair<Contact, Int>? {
     val queries = cleanAlts.mapNotNull { alt ->
         val tokens = alt.split(WORD_SPLIT_REGEX)
             .map { it.trim() }
@@ -988,30 +1004,95 @@ private fun pickBestContactByName(cleanAlts: List<String>, candidates: List<Cont
     }
     if (queries.isEmpty()) return null
 
-    val queryFull = queries.first().joinToString(" ")
-    val ranked = candidates.mapNotNull { contact ->
+    val ranked = candidates.mapIndexedNotNull { idx, contact ->
         val cTokens = contact.name
             .split(WORD_SPLIT_REGEX)
             .map { transliterateWordToLatin(it) }
             .filter { it.isNotEmpty() }
-        if (cTokens.isEmpty()) return@mapNotNull null
+        if (cTokens.isEmpty()) return@mapIndexedNotNull null
         val cFull = cTokens.joinToString(" ")
         var best = Double.MAX_VALUE
+        var bestFullDist = Double.MAX_VALUE
         for (q in queries) {
             val s = scoreQueryAgainstContact(q, cTokens, cFull)
             if (s < best) best = s
+            val fd = normalizedLevenshtein(q.joinToString(" "), cFull)
+            if (fd < bestFullDist) bestFullDist = fd
         }
         if (best <= 0.34) {
-            val fullDist = normalizedLevenshtein(queryFull, cFull)
-            Triple(contact, best, fullDist)
+            RankedContactMatch(contact, idx, best, bestFullDist)
         } else null
-    }.sortedWith(compareBy<Triple<Contact, Double, Double>> { it.second }.thenBy { it.third })
+    }.sortedWith(compareBy<RankedContactMatch> { it.score }.thenBy { it.fullDist })
 
     if (ranked.isEmpty()) return null
-    if (ranked.size == 1) return ranked.first().first
+    if (ranked.size == 1) return ranked[0].contact to ranked[0].index
     val first = ranked[0]
     val second = ranked[1]
-    return if (first.second + 0.08 < second.second || first.third + 0.12 < second.third) first.first else null
+    return if (first.score + 0.08 < second.score || first.fullDist + 0.12 < second.fullDist) {
+        first.contact to first.index
+    } else null
+}
+
+fun hasExplicitBargeInCue(alternatives: List<String>): Boolean {
+    val tokens = alternatives.flatMap { alt ->
+        alt.split(WORD_SPLIT_REGEX).map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+    }
+    val latinTokens = tokens.map { transliterateWordToLatin(it) }
+    fun matchesCue(t: String): Boolean =
+        t in YES_WORDS || t in NO_WORDS || t in LAST_WORDS || CHOICE_WORD_GROUPS.any { t in it.second }
+    return tokens.any(::matchesCue) || latinTokens.any(::matchesCue)
+}
+
+fun isLikelyTtsPromptEcho(
+    alternatives: List<String>,
+    pending: VoiceResult,
+    activeSpokenIndex: Int,
+    activeChunkAgeMs: Long,
+    matchedIndex: Int
+): Boolean {
+    val lowerCombined = alternatives.joinToString(" ").lowercase()
+    if (lowerCombined.contains("who would you like") ||
+        lowerCombined.contains("would you like to call") ||
+        lowerCombined.contains("kisko call karna") ||
+        lowerCombined.contains("call this number")
+    ) {
+        return true
+    }
+
+    // Explicit intent words (yes/haan/call/1/2/cancel) are never spoken in name chunks -> allow instant barge-in
+    if (hasExplicitBargeInCue(alternatives)) {
+        return false
+    }
+
+    // Guard against TTS bleeding the exact contact name currently being pronounced
+    if (activeSpokenIndex >= 0 && matchedIndex == activeSpokenIndex && activeChunkAgeMs < 1600L) {
+        return true
+    }
+
+    // Ignore concatenated multi-name bleed from speaker output
+    if (pending is VoiceResult.Matches && pending.contacts.size > 1) {
+        val primaryLatin = alternatives.firstOrNull().orEmpty()
+            .split(WORD_SPLIT_REGEX)
+            .map { transliterateWordToLatin(it) }
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+        if (primaryLatin.isNotEmpty()) {
+            var fullHits = 0
+            for (c in pending.contacts) {
+                val cLatin = c.name
+                    .split(WORD_SPLIT_REGEX)
+                    .map { transliterateWordToLatin(it) }
+                    .filter { it.isNotEmpty() }
+                    .joinToString(" ")
+                if (cLatin.length >= 3 && primaryLatin.contains(cLatin)) {
+                    fullHits++
+                }
+            }
+            if (fullHits >= 2) return true
+        }
+    }
+
+    return false
 }
 
 fun parseVoiceConfirmation(alternatives: List<String>, pending: VoiceResult): VoiceConfirmOutcome {
@@ -1032,17 +1113,17 @@ fun parseVoiceConfirmation(alternatives: List<String>, pending: VoiceResult): Vo
     when (pending) {
         is VoiceResult.Number -> {
             if (allTokens.any { it in YES_WORDS || it in firstWords } || latinTokens.any { it in YES_WORDS || it in firstWords }) {
-                return VoiceConfirmOutcome.Call(pending.number, null, heardEnglish)
+                return VoiceConfirmOutcome.Call(pending.number, null, 0, heardEnglish)
             }
         }
         is VoiceResult.Matches -> {
             if (pending.contacts.size == 1) {
                 val only = pending.contacts.first()
                 if (allTokens.any { it in YES_WORDS || it in firstWords } || latinTokens.any { it in YES_WORDS || it in firstWords }) {
-                    return VoiceConfirmOutcome.Call(only.number, only.name, heardEnglish)
+                    return VoiceConfirmOutcome.Call(only.number, only.name, 0, heardEnglish)
                 }
                 if (pickBestContactByName(cleanAlts, listOf(only)) != null) {
-                    return VoiceConfirmOutcome.Call(only.number, only.name, heardEnglish)
+                    return VoiceConfirmOutcome.Call(only.number, only.name, 0, heardEnglish)
                 }
             } else if (pending.contacts.size > 1) {
                 for ((idx, words) in CHOICE_WORD_GROUPS) {
@@ -1050,16 +1131,17 @@ fun parseVoiceConfirmation(alternatives: List<String>, pending: VoiceResult): Vo
                         (allTokens.any { it in words } || latinTokens.any { it in words })
                     ) {
                         val chosen = pending.contacts[idx]
-                        return VoiceConfirmOutcome.Call(chosen.number, chosen.name, heardEnglish)
+                        return VoiceConfirmOutcome.Call(chosen.number, chosen.name, idx, heardEnglish)
                     }
                 }
                 if (allTokens.any { it in LAST_WORDS } || latinTokens.any { it in LAST_WORDS }) {
-                    val chosen = pending.contacts.last()
-                    return VoiceConfirmOutcome.Call(chosen.number, chosen.name, heardEnglish)
+                    val lastIdx = pending.contacts.lastIndex
+                    val chosen = pending.contacts[lastIdx]
+                    return VoiceConfirmOutcome.Call(chosen.number, chosen.name, lastIdx, heardEnglish)
                 }
                 val chosen = pickBestContactByName(cleanAlts, pending.contacts)
                 if (chosen != null) {
-                    return VoiceConfirmOutcome.Call(chosen.number, chosen.name, heardEnglish)
+                    return VoiceConfirmOutcome.Call(chosen.first.number, chosen.first.name, chosen.second, heardEnglish)
                 }
             }
         }
@@ -2465,11 +2547,14 @@ data class VoiceUiState(
     val isOpen: Boolean = false,
     val stage: String = "idle",
     val heardEnglish: String = "",
+    val interimEnglish: String = "",
     val promptText: String = "",
     val replyEnglish: String = "",
     val callingMessage: String? = null,
     val statusNote: String? = null,
-    val pendingResult: VoiceResult? = null
+    val pendingResult: VoiceResult? = null,
+    val speakingIndex: Int = -1,
+    val bgListeningActive: Boolean = false
 )
 
 @Composable
@@ -3282,8 +3367,10 @@ private fun VoiceOverlaySheet(
     val cardColor = if (darkTheme) Color(0xFF2C2C2E) else Color.White
     val primaryText = if (darkTheme) Color.White else Color.Black
     val dividerColor = if (darkTheme) Color(0xFF3A3A3C) else Color(0xFFE5E5EA)
-    val isListening = state.stage == "listening_command" || state.stage == "listening_confirm"
-    val isSpeaking = state.stage == "speaking"
+    val isListening = state.stage == "listening_command" ||
+        state.stage == "listening_confirm" ||
+        state.stage == "speaking_and_listening"
+    val isSpeakingOnly = state.stage == "speaking"
     val isCalling = state.stage == "calling"
 
     Box(
@@ -3298,7 +3385,7 @@ private fun VoiceOverlaySheet(
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 560.dp)
+                .heightIn(max = 580.dp)
                 .clickable(enabled = false, onClick = {})
         ) {
             Column(
@@ -3353,7 +3440,7 @@ private fun VoiceOverlaySheet(
                 }
 
                 val circleColor = when {
-                    isCalling || isSpeaking -> IosGreen
+                    isCalling || isSpeakingOnly -> IosGreen
                     isListening -> IosRed
                     else -> IosBlue
                 }
@@ -3367,7 +3454,7 @@ private fun VoiceOverlaySheet(
                 ) {
                     when {
                         isCalling -> Icon(Icons.Filled.Call, null, tint = Color.White, modifier = Modifier.size(34.dp))
-                        isSpeaking -> VoiceSpeakerCanvasIcon(tint = Color.White, modifier = Modifier.size(34.dp))
+                        isSpeakingOnly -> VoiceSpeakerCanvasIcon(tint = Color.White, modifier = Modifier.size(34.dp))
                         else -> MicCanvasIcon(tint = Color.White, modifier = Modifier.size(34.dp))
                     }
                 }
@@ -3376,11 +3463,12 @@ private fun VoiceOverlaySheet(
 
                 val headline = when (state.stage) {
                     "listening_command" -> "Sun raha hoon\\u2026 naam ya number bolo"
-                    "speaking" -> "Naam bol raha hoon\\u2026"
-                    "listening_confirm" -> "Confirm karo\\u2026 naam ya position number bolo"
+                    "speaking" -> "Bol raha hoon\\u2026"
+                    "speaking_and_listening" -> "Naam bol raha hoon \\u00B7 Mic ON hai, beech me bhi naam bolo"
+                    "listening_confirm" -> "Kisko call karna hai? Naam bolo\\u2026"
                     "calling" -> state.callingMessage ?: "Calling\\u2026"
                     else -> if (state.pendingResult != null && state.pendingResult !is VoiceResult.NoMatch) {
-                        "Mic tap karke naam ya number confirm karo"
+                        "Mic tap karke contact ka naam bolo"
                     } else {
                         "Mic tap karke dobara bolo"
                     }
@@ -3393,10 +3481,36 @@ private fun VoiceOverlaySheet(
                     textAlign = TextAlign.Center
                 )
 
-                if (state.heardEnglish.isNotEmpty() && !isCalling) {
+                if (state.bgListeningActive &&
+                    (state.stage == "speaking_and_listening" || state.stage == "listening_confirm")
+                ) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Background Listening ON",
+                        color = IosRed,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center
+                    )
+                }
+
+                if (state.interimEnglish.isNotEmpty() && isListening) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(color = IosBlue.copy(alpha = 0.14f), shape = RoundedCornerShape(10.dp)) {
+                        Text(
+                            text = "\\"\${state.interimEnglish}\\"",
+                            color = IosBlue,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+
+                if (state.heardEnglish.isNotEmpty() && state.stage != "listening_command" && !isCalling) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Heard: \\"\${state.heardEnglish}\\"",
+                        text = "Searched: \\"\${state.heardEnglish}\\"",
                         color = IosSecondaryText,
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center
@@ -3473,18 +3587,28 @@ private fun VoiceOverlaySheet(
                                 Column {
                                     result.contacts.forEachIndexed { idx, contact ->
                                         val engName = toEnglishScript(contact.name)
+                                        val isBeingSpoken = state.speakingIndex == idx
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
+                                                .background(if (isBeingSpoken) IosGreen.copy(alpha = 0.12f) else Color.Transparent)
                                                 .clickable { onCallDirect(contact.number, contact.name) }
                                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Box(
-                                                modifier = Modifier.size(32.dp).clip(CircleShape).background(IosBlue.copy(alpha = 0.15f)),
+                                                modifier = Modifier
+                                                    .size(32.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (isBeingSpoken) IosGreen else IosBlue.copy(alpha = 0.15f)),
                                                 contentAlignment = Alignment.Center
                                             ) {
-                                                Text("\${idx + 1}", color = IosBlue, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                                                Text(
+                                                    "\${idx + 1}",
+                                                    color = if (isBeingSpoken) Color.White else IosBlue,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
                                             }
                                             Spacer(modifier = Modifier.width(12.dp))
                                             Column(modifier = Modifier.weight(1f)) {
@@ -3580,7 +3704,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.widget.Toast
@@ -3593,6 +3719,8 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+private data class TtsSpeechChunk(val text: String, val contactIndex: Int)
 
 class MainActivity : ComponentActivity() {
     private val requiredPermissions = arrayOf(
@@ -3626,12 +3754,22 @@ class MainActivity : ComponentActivity() {
 
     private var isListeningForConfirmation = false
     private var confirmRetryCount = 0
+    private var bgRestartCount = 0
+    private var voiceSessionId = 0
     private var pendingCallNumber: String? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeUtteranceId: String? = null
     private var ttsFallbackRunnable: Runnable? = null
+
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var pendingMicActionForConfirm: Boolean? = null
+    private var isTtsSpeakingNow = false
+    private var activeSpokenIndex = -1
+    private var activeChunkStartedAtMs = 0L
+    private var activeSpeechChunks: List<TtsSpeechChunk> = emptyList()
+    private var activeSpeechChunkPos = 0
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -3644,6 +3782,19 @@ class MainActivity : ComponentActivity() {
         isDefaultDialer = checkIsDefaultDialer()
         if (allGranted) {
             refreshTick++
+        }
+    }
+
+    private val micPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val forConfirm = pendingMicActionForConfirm ?: false
+        pendingMicActionForConfirm = null
+        if (!voiceState.isOpen) return@registerForActivityResult
+        if (granted && SpeechRecognizer.isRecognitionAvailable(this)) {
+            startHeadlessListening(forConfirmation = forConfirm, expectedSession = voiceSessionId)
+        } else {
+            launchFallbackSpeechPopup(forConfirmation = forConfirm)
         }
     }
 
@@ -3666,13 +3817,13 @@ class MainActivity : ComponentActivity() {
             if (!isListeningForConfirmation && voiceState.pendingResult == null) {
                 voiceState = VoiceUiState(isOpen = false)
             } else {
-                voiceState = voiceState.copy(stage = "idle")
+                voiceState = voiceState.copy(stage = "idle", bgListeningActive = false)
             }
             return@registerForActivityResult
         }
         val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).orEmpty()
         if (isListeningForConfirmation) {
-            handleVoiceConfirmationResult(spoken)
+            handleVoiceConfirmationResult(spoken, isPartial = false, fromBackground = false)
         } else {
             handleInitialVoiceResult(spoken)
         }
@@ -3789,6 +3940,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         clearVoiceTimers()
+        destroySpeechRecognizer()
         try { updateExecutor.shutdownNow() } catch (_: Exception) {}
         tts?.stop()
         tts?.shutdown()
@@ -3807,6 +3959,38 @@ class MainActivity : ComponentActivity() {
         ttsFallbackRunnable = null
         mainHandler.removeCallbacksAndMessages(null)
     }
+
+    private fun stopTtsPlaybackOnly() {
+        activeUtteranceId = null
+        ttsFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        ttsFallbackRunnable = null
+        isTtsSpeakingNow = false
+        activeSpokenIndex = -1
+        activeSpeechChunks = emptyList()
+        activeSpeechChunkPos = 0
+        try { tts?.stop() } catch (_: Exception) {}
+        if (voiceState.speakingIndex != -1) {
+            voiceState = voiceState.copy(speakingIndex = -1)
+        }
+    }
+
+    private fun destroySpeechRecognizer() {
+        val sr = speechRecognizer
+        speechRecognizer = null
+        if (sr != null) {
+            try { sr.cancel() } catch (_: Exception) {}
+            try { sr.destroy() } catch (_: Exception) {}
+        }
+        if (voiceState.bgListeningActive) {
+            voiceState = voiceState.copy(bgListeningActive = false)
+        }
+    }
+
+    private fun hasRecordAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun canUseHeadlessRecognizer(): Boolean =
+        hasRecordAudioPermission() && SpeechRecognizer.isRecognitionAvailable(this)
 
     private fun initTextToSpeech() {
         tts = TextToSpeech(this) { status ->
@@ -3848,6 +4032,7 @@ class MainActivity : ComponentActivity() {
 
         when {
             utteranceId.startsWith("DO_CALL_") -> {
+                isTtsSpeakingNow = false
                 val numberToCall = pendingCallNumber
                 pendingCallNumber = null
                 voiceState = VoiceUiState(isOpen = false)
@@ -3856,38 +4041,55 @@ class MainActivity : ComponentActivity() {
                 }
             }
             utteranceId.startsWith("CLOSE_AFTER_") -> {
+                isTtsSpeakingNow = false
                 voiceState = VoiceUiState(isOpen = false)
             }
-            utteranceId.startsWith("ASK_CONFIRM_") -> {
-                val pending = voiceState.pendingResult
-                if (pending != null && pending !is VoiceResult.NoMatch) {
+            utteranceId.startsWith("CHUNK_") -> {
+                val expectedSession = voiceSessionId
+                activeSpeechChunkPos++
+                if (activeSpeechChunkPos < activeSpeechChunks.size) {
                     mainHandler.postDelayed({
-                        if (!isFinishing && voiceState.isOpen && voiceState.pendingResult != null) {
-                            launchVoiceRecognition(forConfirmation = true)
+                        if (!isFinishing && voiceSessionId == expectedSession && voiceState.isOpen) {
+                            playNextSpeechChunk(expectedSession)
                         }
-                    }, 260L)
+                    }, 160L)
                 } else {
-                    voiceState = voiceState.copy(stage = "idle")
+                    isTtsSpeakingNow = false
+                    activeSpokenIndex = -1
+                    val pending = voiceState.pendingResult
+                    if (pending != null && pending !is VoiceResult.NoMatch) {
+                        voiceState = voiceState.copy(
+                            stage = "listening_confirm",
+                            speakingIndex = -1
+                        )
+                        if (canUseHeadlessRecognizer()) {
+                            if (speechRecognizer == null) {
+                                startHeadlessListening(forConfirmation = true, expectedSession = expectedSession)
+                            }
+                        } else {
+                            mainHandler.postDelayed({
+                                if (!isFinishing && voiceSessionId == expectedSession && voiceState.isOpen && voiceState.pendingResult != null) {
+                                    launchFallbackSpeechPopup(forConfirmation = true)
+                                }
+                            }, 240L)
+                        }
+                    } else {
+                        voiceState = voiceState.copy(stage = "idle", speakingIndex = -1)
+                    }
                 }
             }
             utteranceId.startsWith("INFO_ONLY_") -> {
+                isTtsSpeakingNow = false
                 voiceState = voiceState.copy(stage = "idle")
             }
         }
     }
 
-    private fun speakPrompt(text: String, prefix: String, isCallingAnnouncement: Boolean = false) {
-        clearVoiceTimers()
+    private fun speakSingleTts(text: String, prefix: String, isCallingAnnouncement: Boolean, settleDelayMs: Long) {
         val utteranceId = "\${prefix}_\${System.currentTimeMillis()}"
         activeUtteranceId = utteranceId
-        voiceState = voiceState.copy(
-            isOpen = true,
-            stage = if (isCallingAnnouncement) "calling" else "speaking",
-            promptText = text,
-            callingMessage = if (isCallingAnnouncement) text else null
-        )
+        isTtsSpeakingNow = true
 
-        val settleDelay = if (isCallingAnnouncement) 220L else 400L
         mainHandler.postDelayed({
             if (isFinishing || activeUtteranceId != utteranceId) return@postDelayed
             val engine = tts
@@ -3899,7 +4101,7 @@ class MainActivity : ComponentActivity() {
                 val fallbackDelay = if (isCallingAnnouncement) {
                     (text.length * 80L + 900L).coerceIn(1400L, 3000L)
                 } else {
-                    (text.length * 95L + 1500L).coerceIn(2600L, 10000L)
+                    (text.length * 95L + 1100L).coerceIn(1600L, 5000L)
                 }
                 val fallback = Runnable { handleTtsFinished(utteranceId) }
                 ttsFallbackRunnable = fallback
@@ -3912,30 +4114,102 @@ class MainActivity : ComponentActivity() {
             } else {
                 val fallback = Runnable { handleTtsFinished(utteranceId) }
                 ttsFallbackRunnable = fallback
-                mainHandler.postDelayed(fallback, if (isCallingAnnouncement) 750L else 1000L)
+                mainHandler.postDelayed(fallback, if (isCallingAnnouncement) 750L else 950L)
             }
-        }, settleDelay)
+        }, settleDelayMs)
+    }
+
+    private fun speakPrompt(text: String, prefix: String, isCallingAnnouncement: Boolean = false) {
+        clearVoiceTimers()
+        destroySpeechRecognizer()
+        activeSpeechChunks = emptyList()
+        activeSpeechChunkPos = 0
+        activeSpokenIndex = -1
+        voiceState = voiceState.copy(
+            isOpen = true,
+            stage = if (isCallingAnnouncement) "calling" else "speaking",
+            promptText = text,
+            speakingIndex = -1,
+            bgListeningActive = false,
+            callingMessage = if (isCallingAnnouncement) text else null
+        )
+        speakSingleTts(text, prefix, isCallingAnnouncement, if (isCallingAnnouncement) 200L else 320L)
+    }
+
+    private fun playNextSpeechChunk(expectedSession: Int) {
+        if (voiceSessionId != expectedSession || activeSpeechChunkPos >= activeSpeechChunks.size) return
+        val chunk = activeSpeechChunks[activeSpeechChunkPos]
+        activeSpokenIndex = chunk.contactIndex
+        activeChunkStartedAtMs = System.currentTimeMillis()
+        voiceState = voiceState.copy(speakingIndex = chunk.contactIndex)
+        speakSingleTts(chunk.text, "CHUNK", isCallingAnnouncement = false, settleDelayMs = 120L)
+    }
+
+    private fun speakChunksWithBackgroundListening(
+        chunks: List<TtsSpeechChunk>,
+        displayPrompt: String
+    ) {
+        clearVoiceTimers()
+        destroySpeechRecognizer()
+        val mySession = ++voiceSessionId
+        confirmRetryCount = 0
+        bgRestartCount = 0
+        activeSpeechChunks = chunks
+        activeSpeechChunkPos = 0
+        isTtsSpeakingNow = true
+
+        val liveBgAvailable = canUseHeadlessRecognizer()
+        voiceState = voiceState.copy(
+            isOpen = true,
+            stage = if (liveBgAvailable) "speaking_and_listening" else "speaking",
+            promptText = displayPrompt,
+            interimEnglish = "",
+            statusNote = null,
+            bgListeningActive = liveBgAvailable
+        )
+
+        // Turn ON background listening immediately so user can speak mid-speech ("bolte bolte") or after
+        if (liveBgAvailable) {
+            startHeadlessListening(forConfirmation = true, expectedSession = mySession)
+        }
+        playNextSpeechChunk(mySession)
     }
 
     private fun startInstantVoiceSession() {
         clearVoiceTimers()
+        stopTtsPlaybackOnly()
+        destroySpeechRecognizer()
+        voiceSessionId++
         confirmRetryCount = 0
+        bgRestartCount = 0
         pendingCallNumber = null
-        tts?.stop()
         voiceState = VoiceUiState(isOpen = true, stage = "listening_command")
         launchVoiceRecognition(forConfirmation = false)
     }
 
     private fun handleVoiceMicClick() {
         if (voiceState.stage == "calling") return
-        if (voiceState.stage == "speaking") {
+        if (voiceState.stage == "speaking_and_listening") {
+            // Stop reading names and stay in active listening mode
+            stopTtsPlaybackOnly()
+            voiceState = voiceState.copy(stage = "listening_confirm")
+            if (speechRecognizer == null) {
+                bgRestartCount = 0
+                launchVoiceRecognition(forConfirmation = true)
+            }
+            return
+        }
+        if (voiceState.stage == "speaking" || voiceState.stage == "listening_command" || voiceState.stage == "listening_confirm") {
             clearVoiceTimers()
-            tts?.stop()
-            voiceState = voiceState.copy(stage = "idle")
+            stopTtsPlaybackOnly()
+            destroySpeechRecognizer()
+            voiceSessionId++
+            voiceState = voiceState.copy(stage = "idle", bgListeningActive = false)
             return
         }
         val pending = voiceState.pendingResult
         if (pending != null && pending !is VoiceResult.NoMatch) {
+            bgRestartCount = 0
             launchVoiceRecognition(forConfirmation = true)
         } else {
             launchVoiceRecognition(forConfirmation = false)
@@ -3944,29 +4218,40 @@ class MainActivity : ComponentActivity() {
 
     private fun resetVoiceFlow() {
         clearVoiceTimers()
+        stopTtsPlaybackOnly()
+        destroySpeechRecognizer()
+        voiceSessionId++
         confirmRetryCount = 0
+        bgRestartCount = 0
         pendingCallNumber = null
-        tts?.stop()
         voiceState = VoiceUiState(isOpen = false)
     }
 
     private fun announceAndPlaceCall(number: String, name: String?, replyText: String) {
+        clearVoiceTimers()
+        stopTtsPlaybackOnly()
+        destroySpeechRecognizer()
+        voiceSessionId++
         val label = name?.let { toEnglishScript(it) }?.takeIf { it.isNotBlank() } ?: number
         val callMsg = "Calling \$label"
         pendingCallNumber = number
         voiceState = voiceState.copy(
             isOpen = true,
             stage = "calling",
+            interimEnglish = "",
             replyEnglish = replyText,
             callingMessage = callMsg,
             pendingResult = null,
-            statusNote = null
+            statusNote = null,
+            speakingIndex = -1,
+            bgListeningActive = false
         )
         speakPrompt(callMsg, "DO_CALL", isCallingAnnouncement = true)
     }
 
     private fun handleInitialVoiceResult(spoken: List<String>) {
         confirmRetryCount = 0
+        bgRestartCount = 0
         val englishHeard = toEnglishScript(spoken.firstOrNull().orEmpty())
         val parsed = parseVoiceCommand(spoken, contactsList)
         voiceState = VoiceUiState(
@@ -3980,57 +4265,122 @@ class MainActivity : ComponentActivity() {
                 speakPrompt("No match found.", "INFO_ONLY")
             }
             is VoiceResult.Number -> {
-                speakPrompt("\${parsed.number}.", "ASK_CONFIRM")
+                val chunks = listOf(
+                    TtsSpeechChunk(parsed.number, 0),
+                    TtsSpeechChunk("Would you like to call this number?", -1)
+                )
+                speakChunksWithBackgroundListening(
+                    chunks,
+                    "\${parsed.number} — Kya is number par call karna chahte hain?"
+                )
             }
             is VoiceResult.Matches -> {
-                // Speak ONLY the matched names (position + name when multiple, just the name when 1)
                 if (parsed.contacts.size == 1) {
                     val engName = toEnglishScript(parsed.contacts.first().name)
-                    speakPrompt("\$engName.", "ASK_CONFIRM")
+                    val chunks = listOf(
+                        TtsSpeechChunk(engName, 0),
+                        TtsSpeechChunk("Would you like to call \$engName?", -1)
+                    )
+                    speakChunksWithBackgroundListening(
+                        chunks,
+                        "\$engName — Kya inhe call karna chahte hain? Naam ya Haan bolo"
+                    )
                 } else {
-                    val namesOnly = parsed.contacts.mapIndexed { idx, c ->
-                        "\${idx + 1}, \${toEnglishScript(c.name)}"
-                    }.joinToString(". ")
-                    speakPrompt("\$namesOnly.", "ASK_CONFIRM")
+                    val nameList = parsed.contacts.map { toEnglishScript(it.name) }
+                    val chunks = buildList {
+                        nameList.forEachIndexed { idx, name ->
+                            add(TtsSpeechChunk(name, idx))
+                        }
+                        add(TtsSpeechChunk("Who would you like to call?", -1))
+                    }
+                    speakChunksWithBackgroundListening(
+                        chunks,
+                        "\${nameList.joinToString(", ")} — Aap kisko call karna chahte hain?"
+                    )
                 }
             }
         }
     }
 
-    private fun handleVoiceConfirmationResult(spoken: List<String>) {
+    private fun handleVoiceConfirmationResult(
+        spoken: List<String>,
+        isPartial: Boolean,
+        fromBackground: Boolean
+    ): Boolean {
         val pending = voiceState.pendingResult
         if (pending == null || pending is VoiceResult.NoMatch) {
-            voiceState = voiceState.copy(stage = "idle")
-            return
+            if (!isPartial) voiceState = voiceState.copy(stage = "idle", bgListeningActive = false)
+            return false
         }
 
-        when (val outcome = parseVoiceConfirmation(spoken, pending)) {
+        val outcome = parseVoiceConfirmation(spoken, pending)
+        val speakingNow = isTtsSpeakingNow
+
+        when (outcome) {
             is VoiceConfirmOutcome.Call -> {
+                if (speakingNow) {
+                    val ageMs = System.currentTimeMillis() - activeChunkStartedAtMs
+                    if (isLikelyTtsPromptEcho(spoken, pending, activeSpokenIndex, ageMs, outcome.matchedIndex)) {
+                        return false
+                    }
+                }
                 announceAndPlaceCall(outcome.number, outcome.name, outcome.heardEnglish)
+                return true
             }
             is VoiceConfirmOutcome.Cancel -> {
+                if (speakingNow && isLikelyTtsPromptEcho(spoken, pending, -1, 0L, -1)) {
+                    return false
+                }
+                clearVoiceTimers()
+                stopTtsPlaybackOnly()
+                destroySpeechRecognizer()
+                voiceSessionId++
                 voiceState = VoiceUiState(
                     isOpen = true,
                     heardEnglish = voiceState.heardEnglish,
                     replyEnglish = outcome.heardEnglish
                 )
                 speakPrompt("Cancelled.", "CLOSE_AFTER")
+                return true
             }
             is VoiceConfirmOutcome.Unclear -> {
+                if (isPartial || speakingNow) return false
+                val lower = spoken.joinToString(" ").lowercase()
+                if (lower.contains("who would you like") ||
+                    lower.contains("would you like to call") ||
+                    lower.contains("call this number")
+                ) {
+                    return false
+                }
+                if (fromBackground) {
+                    if (confirmRetryCount < 2) {
+                        confirmRetryCount++
+                        voiceState = voiceState.copy(
+                            replyEnglish = outcome.heardEnglish,
+                            statusNote = "Samajh nahi aaya — contact ka naam bolo\\u2026"
+                        )
+                    }
+                    return false
+                }
                 if (confirmRetryCount < 1) {
                     confirmRetryCount++
                     voiceState = voiceState.copy(
                         replyEnglish = outcome.heardEnglish,
                         statusNote = "Reply clear nahi tha, dobara sun raha hoon\\u2026"
                     )
-                    speakPrompt("Please say the name or number.", "ASK_CONFIRM")
+                    speakChunksWithBackgroundListening(
+                        listOf(TtsSpeechChunk("Who would you like to call?", -1)),
+                        "Aap kisko call karna chahte hain?"
+                    )
                 } else {
                     voiceState = voiceState.copy(
                         stage = "idle",
                         replyEnglish = outcome.heardEnglish,
-                        statusNote = "Reply clear nahi tha. Mic tap karke naam ya position number bolo."
+                        bgListeningActive = false,
+                        statusNote = "Reply clear nahi tha. Mic tap karke naam bolo."
                     )
                 }
+                return false
             }
         }
     }
@@ -4091,11 +4441,145 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchVoiceRecognition(forConfirmation: Boolean) {
+        isListeningForConfirmation = forConfirmation
+        if (canUseHeadlessRecognizer()) {
+            val mySession = if (forConfirmation) voiceSessionId else ++voiceSessionId
+            startHeadlessListening(forConfirmation = forConfirmation, expectedSession = mySession)
+            return
+        }
+        if (!hasRecordAudioPermission() && SpeechRecognizer.isRecognitionAvailable(this)) {
+            pendingMicActionForConfirm = forConfirmation
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        launchFallbackSpeechPopup(forConfirmation = forConfirmation)
+    }
+
+    private fun startHeadlessListening(forConfirmation: Boolean, expectedSession: Int) {
+        if (isFinishing || isDestroyed || voiceSessionId != expectedSession) return
+        destroySpeechRecognizer()
+        isListeningForConfirmation = forConfirmation
+
+        val recognizer = try {
+            SpeechRecognizer.createSpeechRecognizer(this)
+        } catch (_: Exception) {
+            launchFallbackSpeechPopup(forConfirmation = forConfirmation)
+            return
+        }
+        speechRecognizer = recognizer
+
+        voiceState = voiceState.copy(
+            stage = when {
+                forConfirmation && isTtsSpeakingNow -> "speaking_and_listening"
+                forConfirmation -> "listening_confirm"
+                else -> "listening_command"
+            },
+            bgListeningActive = forConfirmation,
+            statusNote = if (forConfirmation) voiceState.statusNote else null
+        )
+
+        val restartOrStop = { errorCode: Int ->
+            if (voiceSessionId == expectedSession && voiceState.isOpen) {
+                destroySpeechRecognizer()
+                if (errorCode == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                    launchFallbackSpeechPopup(forConfirmation = forConfirmation)
+                } else if (forConfirmation && voiceState.pendingResult != null && voiceState.pendingResult !is VoiceResult.NoMatch) {
+                    if (isTtsSpeakingNow || bgRestartCount < 4) {
+                        if (!isTtsSpeakingNow) bgRestartCount++
+                        mainHandler.postDelayed({
+                            if (!isFinishing && voiceSessionId == expectedSession && voiceState.isOpen && voiceState.stage != "calling") {
+                                startHeadlessListening(forConfirmation = true, expectedSession = expectedSession)
+                            }
+                        }, 240L)
+                    } else {
+                        voiceState = voiceState.copy(
+                            stage = "idle",
+                            bgListeningActive = false,
+                            statusNote = "Mic tap karke contact ka naam bolo."
+                        )
+                    }
+                } else if (!forConfirmation) {
+                    voiceState = voiceState.copy(
+                        stage = "idle",
+                        bgListeningActive = false,
+                        statusNote = "Kuch sunai nahi diya — Mic tap karke dobara bolo."
+                    )
+                }
+            }
+        }
+
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                if (voiceSessionId != expectedSession || !voiceState.isOpen) return
+                val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                if (partials.isEmpty()) return
+                voiceState = voiceState.copy(interimEnglish = toEnglishScript(partials.first()))
+                if (forConfirmation) {
+                    // Instant barge-in while app is still reading names ("bolte bolte")
+                    handleVoiceConfirmationResult(partials, isPartial = true, fromBackground = true)
+                }
+            }
+
+            override fun onResults(results: Bundle?) {
+                if (voiceSessionId != expectedSession || !voiceState.isOpen) return
+                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                destroySpeechRecognizer()
+                if (spoken.isEmpty()) {
+                    restartOrStop(SpeechRecognizer.ERROR_NO_MATCH)
+                    return
+                }
+                if (forConfirmation) {
+                    val matched = handleVoiceConfirmationResult(spoken, isPartial = false, fromBackground = true)
+                    if (!matched && voiceSessionId == expectedSession && voiceState.isOpen && voiceState.stage != "calling") {
+                        restartOrStop(SpeechRecognizer.ERROR_NO_MATCH)
+                    }
+                } else {
+                    handleInitialVoiceResult(spoken)
+                }
+            }
+
+            override fun onError(error: Int) {
+                restartOrStop(error)
+            }
+        })
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3500L)
+        }
+        try {
+            recognizer.startListening(intent)
+        } catch (_: Exception) {
+            destroySpeechRecognizer()
+            launchFallbackSpeechPopup(forConfirmation = forConfirmation)
+        }
+    }
+
+    private fun launchFallbackSpeechPopup(forConfirmation: Boolean) {
         clearVoiceTimers()
-        tts?.stop()
+        stopTtsPlaybackOnly()
+        destroySpeechRecognizer()
         isListeningForConfirmation = forConfirmation
         voiceState = voiceState.copy(
             stage = if (forConfirmation) "listening_confirm" else "listening_command",
+            bgListeningActive = false,
             statusNote = null
         )
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -4104,7 +4588,7 @@ class MainActivity : ComponentActivity() {
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             putExtra(
                 RecognizerIntent.EXTRA_PROMPT,
-                if (forConfirmation) "Naam ya position number bolo (1, 2, 3…)" else "Naam ya number bolo"
+                if (forConfirmation) "Kisko call karna hai? Naam bolo" else "Naam ya number bolo"
             )
         }
         try {
