@@ -59,20 +59,20 @@ jobs:
           echo "IDIALER_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
           echo "IDIALER_VERSION_NAME=1.0.$VERSION_CODE" >> "$GITHUB_ENV"
 
-      - name: Build Debug APK
+      - name: Build Release APK
         working-directory: android-app
         env:
           IDIALER_GITHUB_REPO: ${{ github.repository }}
           IDIALER_STORE_PASSWORD: ${{ secrets.IDIALER_STORE_PASSWORD }}
           IDIALER_KEY_ALIAS: ${{ secrets.IDIALER_KEY_ALIAS }}
           IDIALER_KEY_PASSWORD: ${{ secrets.IDIALER_KEY_PASSWORD }}
-        run: gradle assembleDebug
+        run: gradle assembleRelease
 
       - name: Upload iDialer APK
         uses: actions/upload-artifact@v4
         with:
           name: iDialer-APK
-          path: android-app/app/build/outputs/apk/debug/app-debug.apk
+          path: android-app/app/build/outputs/apk/release/app-release.apk
 
       - name: Publish Remote Update Release
         env:
@@ -80,7 +80,7 @@ jobs:
         run: |
           TAG="v${IDIALER_VERSION_NAME}"
           APK_OUT="iDialer-${TAG}.apk"
-          cp "android-app/app/build/outputs/apk/debug/app-debug.apk" "$APK_OUT"
+          cp "android-app/app/build/outputs/apk/release/app-release.apk" "$APK_OUT"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_OUT" --clobber
           else

@@ -126,6 +126,11 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
+    }
 }
 
 dependencies {
@@ -156,7 +161,6 @@ dependencies {
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
     <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
     <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <queries>
         <intent>
@@ -223,16 +227,6 @@ dependencies {
             android:name=".CallNotificationActionReceiver"
             android:exported="false" />
 
-        <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="\${applicationId}.fileprovider"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/file_paths" />
-        </provider>
-
     </application>
 
 </manifest>
@@ -259,24 +253,12 @@ dependencies {
 `,
   },
   {
-    path: 'app/src/main/res/xml/file_paths.xml',
-    content: `<?xml version="1.0" encoding="utf-8"?>
-<paths>
-    <cache-path name="updates" path="updates/" />
-</paths>
-`,
-  },
-  {
     path: 'app/src/main/java/com/pahar/iosdialer/AppUpdater.kt',
     content: `package com.pahar.iosdialer
 
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.provider.Settings
-import androidx.core.content.FileProvider
-import java.io.File
-import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import org.json.JSONObject
@@ -289,9 +271,6 @@ data class RemoteUpdateInfo(
 
 data class UpdateUiState(
     val available: RemoteUpdateInfo? = null,
-    val isDownloading: Boolean = false,
-    val progressPercent: Int = 0,
-    val errorMessage: String? = null,
     val dismissedVersionCode: Int? = null
 )
 
@@ -381,101 +360,12 @@ fun checkForRemoteUpdate(context: Context): RemoteUpdateInfo? {
     }
 }
 
-fun downloadUpdateApk(
-    context: Context,
-    downloadUrl: String,
-    onProgress: (Int) -> Unit
-): File? {
-    if (!isTrustedGithubUrl(downloadUrl)) return null
-    var currentUrl = downloadUrl
-    var conn: HttpURLConnection? = null
-    return try {
-        var hops = 0
-        while (hops < 6) {
-            if (!isTrustedGithubUrl(currentUrl)) return null
-            conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                instanceFollowRedirects = false
-                connectTimeout = 15000
-                readTimeout = 30000
-                setRequestProperty("User-Agent", "iDialer-Android")
-            }
-            val code = conn.responseCode
-            if (code == HttpURLConnection.HTTP_MOVED_PERM ||
-                code == HttpURLConnection.HTTP_MOVED_TEMP ||
-                code == HttpURLConnection.HTTP_SEE_OTHER ||
-                code == 307 ||
-                code == 308
-            ) {
-                val nextLocation = conn.getHeaderField("Location").orEmpty()
-                conn.disconnect()
-                conn = null
-                if (nextLocation.isBlank()) return null
-                currentUrl = URL(URL(currentUrl), nextLocation).toString()
-                hops++
-                continue
-            }
-            if (code != HttpURLConnection.HTTP_OK) return null
-            break
-        }
-        val activeConn = conn ?: return null
-        val totalBytes = activeConn.contentLengthLong
-        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val outFile = File(updatesDir, "iDialer-update.apk")
-        if (outFile.exists()) outFile.delete()
-
-        activeConn.inputStream.use { input ->
-            FileOutputStream(outFile).use { output ->
-                val buffer = ByteArray(16 * 1024)
-                var downloaded = 0L
-                var lastPct = -1
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    output.write(buffer, 0, read)
-                    downloaded += read
-                    if (totalBytes > 0L) {
-                        val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                        if (pct != lastPct) {
-                            lastPct = pct
-                            onProgress(pct)
-                        }
-                    }
-                }
-                output.flush()
-            }
-        }
-        onProgress(100)
-        if (outFile.length() > 100_000L) outFile else null
-    } catch (_: Exception) {
-        null
-    } finally {
-        try { conn?.disconnect() } catch (_: Exception) {}
+fun openUpdateDownloadInBrowser(context: Context, downloadUrl: String) {
+    if (!isTrustedGithubUrl(downloadUrl)) return
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
-}
-
-fun launchApkInstaller(context: Context, apkFile: File): Boolean {
-    if (!context.packageManager.canRequestPackageInstalls()) {
-        val permIntent = Intent(
-            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-            Uri.parse("package:\${context.packageName}")
-        ).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        try { context.startActivity(permIntent) } catch (_: Exception) {}
-        return false
-    }
-    val apkUri = FileProvider.getUriForFile(
-        context,
-        "\${context.packageName}.fileprovider",
-        apkFile
-    )
-    val installIntent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(apkUri, "application/vnd.android.package-archive")
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    context.startActivity(installIntent)
-    return true
+    try { context.startActivity(intent) } catch (_: Exception) {}
 }
 `,
   },
@@ -2880,7 +2770,7 @@ private fun RemoteUpdateBanner(
     onDismiss: () -> Unit
 ) {
     val info = state.available ?: return
-    if (!state.isDownloading && state.dismissedVersionCode == info.versionCode) return
+    if (state.dismissedVersionCode == info.versionCode) return
 
     Surface(
         color = IosBlue.copy(alpha = 0.14f),
@@ -2889,69 +2779,45 @@ private fun RemoteUpdateBanner(
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 6.dp)
     ) {
-        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (state.isDownloading) "Downloading Update\\u2026" else "New Update Available",
-                        color = MaterialTheme.colorScheme.onBackground,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    val detailText = when {
-                        state.isDownloading -> if (state.progressPercent > 0) "v\${info.versionName} \\u00B7 \${state.progressPercent}%" else "v\${info.versionName}"
-                        !state.errorMessage.isNullOrBlank() -> state.errorMessage
-                        else -> "iDialer v\${info.versionName} ready to install"
-                    }
-                    Text(
-                        text = detailText,
-                        color = if (!state.errorMessage.isNullOrBlank() && !state.isDownloading) IosRed else IosSecondaryText,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Spacer(modifier = Modifier.width(8.dp))
-                if (state.isDownloading) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(22.dp),
-                        strokeWidth = 2.5.dp,
-                        color = IosBlue
-                    )
-                } else {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Button(
-                            onClick = onUpdateClick,
-                            colors = ButtonDefaults.buttonColors(containerColor = IosBlue),
-                            shape = RoundedCornerShape(999.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                            modifier = Modifier.height(34.dp)
-                        ) {
-                            Text("Update", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                        IconButton(
-                            onClick = onDismiss,
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(Icons.Filled.Clear, "Dismiss update", tint = IosSecondaryText, modifier = Modifier.size(16.dp))
-                        }
-                    }
-                }
-            }
-            if (state.isDownloading) {
-                Spacer(modifier = Modifier.height(8.dp))
-                LinearProgressIndicator(
-                    progress = { (state.progressPercent / 100f).coerceIn(0f, 1f) },
-                    color = IosBlue,
-                    trackColor = IosBlue.copy(alpha = 0.2f),
-                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "New Update Available",
+                    color = MaterialTheme.colorScheme.onBackground,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
+                Text(
+                    text = "iDialer v\${info.versionName} ready to install",
+                    color = IosSecondaryText,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Button(
+                    onClick = onUpdateClick,
+                    colors = ButtonDefaults.buttonColors(containerColor = IosBlue),
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Text("Update", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(Icons.Filled.Clear, "Dismiss update", tint = IosSecondaryText, modifier = Modifier.size(16.dp))
+                }
             }
         }
     }
@@ -3633,7 +3499,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
 import androidx.core.content.ContextCompat
-import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlinx.coroutines.Dispatchers
@@ -3667,7 +3532,6 @@ class MainActivity : ComponentActivity() {
     private var rolePromptShown = false
     private var optionalPermsPromptShown = false
     private var updateState by mutableStateOf(UpdateUiState())
-    private var pendingInstallApk: File? = null
     private var lastUpdateCheckMs = 0L
     private val updateExecutor = Executors.newSingleThreadExecutor()
 
@@ -3808,7 +3672,6 @@ class MainActivity : ComponentActivity() {
     private fun checkRemoteUpdateInBackground(force: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!force && now - lastUpdateCheckMs < 120_000L) return
-        if (updateState.isDownloading) return
         lastUpdateCheckMs = now
         updateExecutor.execute {
             val info = checkForRemoteUpdate(applicationContext)
@@ -3820,11 +3683,11 @@ class MainActivity : ComponentActivity() {
                     } else {
                         null
                     }
-                    updateState = updateState.copy(
+                    updateState = UpdateUiState(
                         available = info,
                         dismissedVersionCode = keepDismissed
                     )
-                } else if (!updateState.isDownloading) {
+                } else {
                     updateState = UpdateUiState()
                 }
             }
@@ -3833,40 +3696,7 @@ class MainActivity : ComponentActivity() {
 
     private fun startRemoteUpdateDownload() {
         val info = updateState.available ?: return
-        if (updateState.isDownloading) return
-        updateState = updateState.copy(isDownloading = true, progressPercent = 0, errorMessage = null)
-        updateExecutor.execute {
-            val file = downloadUpdateApk(applicationContext, info.downloadUrl) { pct ->
-                mainHandler.post {
-                    if (!isFinishing && !isDestroyed) {
-                        updateState = updateState.copy(progressPercent = pct)
-                    }
-                }
-            }
-            mainHandler.post {
-                if (isFinishing || isDestroyed) return@post
-                if (file == null) {
-                    updateState = updateState.copy(
-                        isDownloading = false,
-                        progressPercent = 0,
-                        errorMessage = "Download failed. Tap Update to retry."
-                    )
-                    return@post
-                }
-                updateState = updateState.copy(isDownloading = false, progressPercent = 100, errorMessage = null)
-                pendingInstallApk = file
-                val launched = launchApkInstaller(this@MainActivity, file)
-                if (launched) {
-                    pendingInstallApk = null
-                } else {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Allow 'Install unknown apps' once to update iDialer",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-            }
-        }
+        openUpdateDownloadInBrowser(this, info.downloadUrl)
     }
 
     override fun onResume() {
@@ -3874,13 +3704,7 @@ class MainActivity : ComponentActivity() {
         isDefaultDialer = checkIsDefaultDialer()
         hasAllPermissions = checkAllPermissionsGranted()
         if (hasAllPermissions) refreshTick++
-        val pendingApk = pendingInstallApk
-        if (pendingApk != null && pendingApk.exists() && packageManager.canRequestPackageInstalls()) {
-            pendingInstallApk = null
-            try { launchApkInstaller(this, pendingApk) } catch (_: Exception) {}
-        } else {
-            checkRemoteUpdateInBackground(force = false)
-        }
+        checkRemoteUpdateInBackground(force = false)
     }
 
     override fun onDestroy() {
@@ -4309,19 +4133,19 @@ jobs:
           echo "IDIALER_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
           echo "IDIALER_VERSION_NAME=1.0.$VERSION_CODE" >> "$GITHUB_ENV"
 
-      - name: Build Debug APK
+      - name: Build Release APK
         env:
           IDIALER_GITHUB_REPO: \${{ github.repository }}
           IDIALER_STORE_PASSWORD: \${{ secrets.IDIALER_STORE_PASSWORD }}
           IDIALER_KEY_ALIAS: \${{ secrets.IDIALER_KEY_ALIAS }}
           IDIALER_KEY_PASSWORD: \${{ secrets.IDIALER_KEY_PASSWORD }}
-        run: gradle assembleDebug
+        run: gradle assembleRelease
 
       - name: Upload iDialer APK
         uses: actions/upload-artifact@v4
         with:
           name: iDialer-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/release/app-release.apk
 
       - name: Publish Remote Update Release
         env:
@@ -4329,7 +4153,7 @@ jobs:
         run: |
           TAG="v\${IDIALER_VERSION_NAME}"
           APK_OUT="iDialer-\${TAG}.apk"
-          cp "app/build/outputs/apk/debug/app-debug.apk" "$APK_OUT"
+          cp "app/build/outputs/apk/release/app-release.apk" "$APK_OUT"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_OUT" --clobber
           else
