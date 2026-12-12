@@ -160,6 +160,7 @@ dependencies {
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
     <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <queries>
@@ -2498,6 +2499,7 @@ import android.app.Activity
 import android.telecom.Call
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -2554,6 +2556,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -2602,7 +2606,8 @@ data class VoiceUiState(
     val statusNote: String? = null,
     val pendingResult: VoiceResult? = null,
     val speakingIndex: Int = -1,
-    val bgListeningActive: Boolean = false
+    val bgListeningActive: Boolean = false,
+    val voicePersona: String = "Breeze"
 )
 
 @Composable
@@ -2622,6 +2627,7 @@ fun IDialerApp(
     voiceState: VoiceUiState,
     onVoiceFabClick: () -> Unit,
     onVoiceMicClick: () -> Unit,
+    onSelectVoicePersona: (String) -> Unit,
     onCloseVoice: () -> Unit,
     onVoiceDirectCall: (String, String?) -> Unit,
     onRequestPermissions: () -> Unit,
@@ -2729,6 +2735,7 @@ fun IDialerApp(
             VoiceOverlaySheet(
                 state = voiceState,
                 onMicClick = onVoiceMicClick,
+                onSelectVoicePersona = onSelectVoicePersona,
                 onRetry = onVoiceFabClick,
                 onClose = onCloseVoice,
                 onCallDirect = onVoiceDirectCall
@@ -3530,22 +3537,158 @@ private fun KeypadScreen(
 }
 
 @Composable
+private fun ChatGptVoiceOrb(
+    isListening: Boolean,
+    isSpeaking: Boolean,
+    isCalling: Boolean,
+    onClick: () -> Unit
+) {
+    val infinite = rememberInfiniteTransition(label = "chatgpt_orb")
+    val breatheScale by infinite.animateFloat(
+        initialValue = 0.96f,
+        targetValue = if (isSpeaking) 1.09f else if (isListening) 1.05f else 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = if (isSpeaking) 780 else 1900,
+                easing = FastOutSlowInEasing
+            ),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "orb_scale"
+    )
+    val swirlAngle by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 6.283185f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = if (isSpeaking) 3200 else 6500,
+                easing = LinearEasing
+            ),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "orb_swirl"
+    )
+    val rippleProgress by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2100, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "orb_ripple"
+    )
+
+    Box(
+        modifier = Modifier
+            .size(168.dp)
+            .clickable(enabled = !isCalling, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val center = Offset(size.width / 2f, size.height / 2f)
+            val baseRadius = size.minDimension * 0.34f * breatheScale
+
+            // Outer ambient halo
+            val haloColor = if (isCalling) IosGreen else Color(0xFF38BDF8)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(haloColor.copy(alpha = 0.34f), Color.Transparent),
+                    center = center,
+                    radius = baseRadius * 1.65f
+                ),
+                radius = baseRadius * 1.65f,
+                center = center
+            )
+
+            // Reactive ripple ring when listening or speaking
+            if (isListening || isSpeaking) {
+                val rRadius = baseRadius * (1.02f + 0.56f * rippleProgress)
+                val rAlpha = (1f - rippleProgress) * 0.42f
+                drawCircle(
+                    color = if (isCalling) IosGreen.copy(alpha = rAlpha) else Color(0xFF7DD3FC).copy(alpha = rAlpha),
+                    radius = rRadius,
+                    center = center,
+                    style = Stroke(width = 2.dp.toPx())
+                )
+            }
+
+            // Main ChatGPT sky-blue/emerald luminous orb
+            val coreColors = if (isCalling) {
+                listOf(Color(0xFFDCFCE7), Color(0xFF34C759), Color(0xFF047857))
+            } else {
+                listOf(Color(0xFFF8FAFC), Color(0xFFBAE6FD), Color(0xFF38BDF8), Color(0xFF1D4ED8))
+            }
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = coreColors,
+                    center = Offset(center.x - baseRadius * 0.25f, center.y - baseRadius * 0.28f),
+                    radius = baseRadius * 1.25f
+                ),
+                radius = baseRadius,
+                center = center
+            )
+
+            // Swirling cloudy highlight blobs inside orb
+            val drift = baseRadius * 0.26f
+            val blob1 = Offset(
+                center.x + cos(swirlAngle) * drift,
+                center.y + sin(swirlAngle) * drift
+            )
+            val blob2 = Offset(
+                center.x + cos(swirlAngle + 3.14159f) * drift * 0.85f,
+                center.y + sin(swirlAngle + 3.14159f) * drift * 0.85f
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color.White.copy(alpha = 0.62f), Color.Transparent),
+                    center = blob1,
+                    radius = baseRadius * 0.68f
+                ),
+                radius = baseRadius * 0.68f,
+                center = blob1
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        (if (isCalling) Color(0xFF6EE7B7) else Color(0xFF7DD3FC)).copy(alpha = 0.48f),
+                        Color.Transparent
+                    ),
+                    center = blob2,
+                    radius = baseRadius * 0.62f
+                ),
+                radius = baseRadius * 0.62f,
+                center = blob2
+            )
+        }
+
+        if (isCalling) {
+            Icon(Icons.Filled.Call, null, tint = Color.White, modifier = Modifier.size(34.dp))
+        }
+    }
+}
+
+@Composable
 private fun VoiceOverlaySheet(
     state: VoiceUiState,
     onMicClick: () -> Unit,
+    onSelectVoicePersona: (String) -> Unit,
     onRetry: () -> Unit,
     onClose: () -> Unit,
     onCallDirect: (String, String?) -> Unit
 ) {
-    val darkTheme = isSystemInDarkTheme()
-    val sheetBg = if (darkTheme) Color(0xFF1C1C1E) else IosLightBg
-    val cardColor = if (darkTheme) Color(0xFF2C2C2E) else Color.White
-    val primaryText = if (darkTheme) Color.White else Color.Black
-    val dividerColor = if (darkTheme) Color(0xFF3A3A3C) else Color(0xFFE5E5EA)
+    val sheetBg = Color(0xFF090B10)
+    val cardColor = Color(0xFF141822)
+    val primaryText = Color.White
+    val mutedText = Color(0xFF94A3B8)
+    val dividerColor = Color(0xFF232938)
+    val skyAccent = Color(0xFF38BDF8)
+
     val isListening = state.stage == "listening_command" ||
         state.stage == "listening_confirm" ||
         state.stage == "speaking_and_listening"
-    val isSpeakingOnly = state.stage == "speaking"
+    val isSpeaking = state.stage == "speaking" ||
+        state.stage == "speaking_and_listening" ||
+        state.stage == "calling"
     val isCalling = state.stage == "calling"
 
     BackHandler(enabled = !isCalling) {
@@ -3555,16 +3698,16 @@ private fun VoiceOverlaySheet(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.58f))
+            .background(Color.Black.copy(alpha = 0.72f))
             .clickable(onClick = { if (!isCalling) onClose() }),
         contentAlignment = Alignment.BottomCenter
     ) {
         Surface(
             color = sheetBg,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 580.dp)
+                .heightIn(max = 620.dp)
                 .clickable(enabled = false, onClick = {})
         ) {
             Column(
@@ -3579,9 +3722,9 @@ private fun VoiceOverlaySheet(
                         .width(40.dp)
                         .height(4.dp)
                         .clip(CircleShape)
-                        .background(IosSecondaryText.copy(alpha = 0.4f))
+                        .background(Color.White.copy(alpha = 0.2f))
                 )
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -3589,74 +3732,108 @@ private fun VoiceOverlaySheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (!isCalling && (state.pendingResult != null || state.heardEnglish.isNotEmpty())) {
-                        TextButton(onClick = onRetry) {
-                            Text("Retry", color = IosBlue, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Surface(
+                            color = Color.White.copy(alpha = 0.1f),
+                            shape = CircleShape,
+                            modifier = Modifier.clickable(onClick = onRetry)
+                        ) {
+                            Text(
+                                "Retry",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
                         }
                     } else {
-                        Spacer(modifier = Modifier.width(48.dp))
+                        Text(
+                            "Voice Mode",
+                            color = skyAccent.copy(alpha = 0.9f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
-                    IconButton(onClick = onClose) {
-                        Icon(Icons.Filled.Clear, "Close", tint = IosSecondaryText)
+
+                    if (!isCalling) {
+                        Surface(color = Color.White.copy(alpha = 0.08f), shape = CircleShape) {
+                            Row(modifier = Modifier.padding(2.dp)) {
+                                listOf("Breeze", "Sol", "Cove").forEach { persona ->
+                                    val selected = state.voicePersona == persona
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(if (selected) skyAccent.copy(alpha = 0.25f) else Color.Transparent)
+                                            .clickable { onSelectVoicePersona(persona) }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                                    ) {
+                                        Text(
+                                            text = persona,
+                                            color = if (selected) Color(0xFFBAE6FD) else mutedText,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.1f))
+                            .clickable(onClick = onClose),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Filled.Clear, "Close", tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(18.dp))
                     }
                 }
+
+                Spacer(modifier = Modifier.height(6.dp))
 
                 if (!state.callingMessage.isNullOrBlank()) {
                     Surface(
-                        color = IosGreen,
+                        color = IosGreen.copy(alpha = 0.2f),
                         shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
                         ) {
-                            Icon(Icons.Filled.Call, null, tint = Color.White, modifier = Modifier.size(20.dp))
+                            Icon(Icons.Filled.Call, null, tint = Color(0xFF6EE7B7), modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(10.dp))
-                            Text(state.callingMessage, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                            Text(state.callingMessage, color = Color(0xFF6EE7B7), fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
 
-                val circleColor = when {
-                    isCalling || isSpeakingOnly -> IosGreen
-                    isListening -> IosRed
-                    else -> IosBlue
-                }
-                Box(
-                    modifier = Modifier
-                        .size(82.dp)
-                        .clip(CircleShape)
-                        .background(circleColor)
-                        .clickable(enabled = !isCalling, onClick = onMicClick),
-                    contentAlignment = Alignment.Center
-                ) {
-                    when {
-                        isCalling -> Icon(Icons.Filled.Call, null, tint = Color.White, modifier = Modifier.size(34.dp))
-                        isSpeakingOnly -> VoiceSpeakerCanvasIcon(tint = Color.White, modifier = Modifier.size(34.dp))
-                        else -> MicCanvasIcon(tint = Color.White, modifier = Modifier.size(34.dp))
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
+                ChatGptVoiceOrb(
+                    isListening = isListening,
+                    isSpeaking = isSpeaking,
+                    isCalling = isCalling,
+                    onClick = onMicClick
+                )
 
                 val headline = when (state.stage) {
-                    "listening_command" -> "Sun raha hoon\\u2026 naam ya number bolo"
-                    "speaking" -> "Bol raha hoon\\u2026"
-                    "speaking_and_listening" -> "Naam bol raha hoon \\u00B7 Mic ON hai, beech me bhi naam bolo"
-                    "listening_confirm" -> "Kisko call karna hai? Naam bolo\\u2026"
+                    "listening_command" -> "Listening\\u2026 say a name or number"
+                    "speaking" -> "Speaking\\u2026"
+                    "speaking_and_listening" -> "Speaking \\u00B7 interrupt anytime"
+                    "listening_confirm" -> "Who would you like to call?"
                     "calling" -> state.callingMessage ?: "Calling\\u2026"
                     else -> if (state.pendingResult != null && state.pendingResult !is VoiceResult.NoMatch) {
-                        "Mic tap karke contact ka naam bolo"
+                        "Tap orb & say a name"
                     } else {
-                        "Mic tap karke dobara bolo"
+                        "Tap orb to speak"
                     }
                 }
                 Text(
                     text = headline,
                     color = primaryText,
                     fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = FontWeight.Medium,
                     textAlign = TextAlign.Center
                 )
 
@@ -3665,57 +3842,50 @@ private fun VoiceOverlaySheet(
                 ) {
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Background Listening ON",
-                        color = IosRed,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        text = "Live listening active",
+                        color = skyAccent.copy(alpha = 0.85f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
                         textAlign = TextAlign.Center
                     )
                 }
 
                 if (state.interimEnglish.isNotEmpty() && isListening) {
                     Spacer(modifier = Modifier.height(8.dp))
-                    Surface(color = IosBlue.copy(alpha = 0.14f), shape = RoundedCornerShape(10.dp)) {
+                    Surface(color = skyAccent.copy(alpha = 0.16f), shape = CircleShape) {
                         Text(
                             text = "\\"\${state.interimEnglish}\\"",
-                            color = IosBlue,
+                            color = Color(0xFFBAE6FD),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
                         )
                     }
-                }
-
-                if (state.heardEnglish.isNotEmpty() && state.stage != "listening_command" && !isCalling) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "Searched: \\"\${state.heardEnglish}\\"",
-                        color = IosSecondaryText,
-                        fontSize = 13.sp,
-                        textAlign = TextAlign.Center
-                    )
                 }
 
                 if (state.promptText.isNotEmpty() && !isCalling) {
                     Spacer(modifier = Modifier.height(8.dp))
-                    Surface(color = cardColor, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            text = state.promptText,
-                            color = primaryText,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                        )
-                    }
+                    Text(
+                        text = state.promptText,
+                        color = Color.White.copy(alpha = 0.78f),
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 8.dp)
+                    )
                 }
 
-                if (state.replyEnglish.isNotEmpty() && !isCalling) {
+                if (state.heardEnglish.isNotEmpty() && state.stage != "listening_command" && !isCalling) {
                     Spacer(modifier = Modifier.height(6.dp))
+                    val sub = if (state.replyEnglish.isNotEmpty()) {
+                        "Heard: \\"\${state.heardEnglish}\\" \\u00B7 You: \\"\${state.replyEnglish}\\""
+                    } else {
+                        "Heard: \\"\${state.heardEnglish}\\""
+                    }
                     Text(
-                        text = "Reply: \\"\${state.replyEnglish}\\"",
-                        color = IosSecondaryText,
-                        fontSize = 13.sp,
+                        text = sub,
+                        color = mutedText,
+                        fontSize = 12.sp,
                         textAlign = TextAlign.Center
                     )
                 }
@@ -3724,30 +3894,31 @@ private fun VoiceOverlaySheet(
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = state.statusNote,
-                        color = IosRed,
-                        fontSize = 13.sp,
+                        color = Color(0xFFFCD34D),
+                        fontSize = 12.sp,
                         textAlign = TextAlign.Center
                     )
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
                 if (!isCalling) {
                     when (val result = state.pendingResult) {
                         is VoiceResult.Number -> {
-                            Surface(color = cardColor, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                            Surface(color = cardColor, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.padding(16.dp)) {
-                                    Text("Detected Number", color = IosSecondaryText, fontSize = 12.sp)
+                                    Text("Detected Number", color = mutedText, fontSize = 12.sp)
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(result.number, color = primaryText, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
                                     Spacer(modifier = Modifier.height(14.dp))
                                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        OutlinedButton(
+                                        Button(
                                             onClick = onClose,
                                             shape = RoundedCornerShape(12.dp),
+                                            colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.1f), contentColor = Color.White),
                                             modifier = Modifier.weight(1f).height(46.dp)
                                         ) {
-                                            Text("Cancel", color = IosRed, fontWeight = FontWeight.SemiBold)
+                                            Text("Cancel", fontWeight = FontWeight.SemiBold)
                                         }
                                         Button(
                                             onClick = { onCallDirect(result.number, null) },
@@ -3762,7 +3933,7 @@ private fun VoiceOverlaySheet(
                             }
                         }
                         is VoiceResult.Matches -> {
-                            Surface(color = cardColor, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                            Surface(color = cardColor, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                                 Column {
                                     result.contacts.forEachIndexed { idx, contact ->
                                         val engName = toEnglishScript(contact.name)
@@ -3770,7 +3941,7 @@ private fun VoiceOverlaySheet(
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .background(if (isBeingSpoken) IosGreen.copy(alpha = 0.12f) else Color.Transparent)
+                                                .background(if (isBeingSpoken) skyAccent.copy(alpha = 0.16f) else Color.Transparent)
                                                 .clickable { onCallDirect(contact.number, contact.name) }
                                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                                             verticalAlignment = Alignment.CenterVertically
@@ -3779,20 +3950,20 @@ private fun VoiceOverlaySheet(
                                                 modifier = Modifier
                                                     .size(32.dp)
                                                     .clip(CircleShape)
-                                                    .background(if (isBeingSpoken) IosGreen else IosBlue.copy(alpha = 0.15f)),
+                                                    .background(if (isBeingSpoken) skyAccent else Color.White.copy(alpha = 0.12f)),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Text(
                                                     "\${idx + 1}",
-                                                    color = if (isBeingSpoken) Color.White else IosBlue,
+                                                    color = if (isBeingSpoken) sheetBg else Color(0xFF7DD3FC),
                                                     fontSize = 14.sp,
                                                     fontWeight = FontWeight.Bold
                                                 )
                                             }
                                             Spacer(modifier = Modifier.width(12.dp))
                                             Column(modifier = Modifier.weight(1f)) {
-                                                Text(engName, color = primaryText, fontSize = 17.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                Text(contact.number, color = IosSecondaryText, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text(engName, color = primaryText, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text(contact.number, color = mutedText, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
                                             Box(
                                                 modifier = Modifier.size(36.dp).clip(CircleShape).background(IosGreen),
@@ -3809,14 +3980,14 @@ private fun VoiceOverlaySheet(
                             }
                         }
                         is VoiceResult.NoMatch -> {
-                            Surface(color = cardColor, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                            Surface(color = cardColor, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text("No matching contact found", color = primaryText, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("No matching contact found", color = primaryText, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
-                                        text = "Heard: \\"\${state.heardEnglish.ifBlank { "nothing" }}\\" \\u00B7 Naam ya number dobara bolo",
-                                        color = IosSecondaryText,
-                                        fontSize = 13.sp,
+                                        text = "Heard: \\"\${state.heardEnglish.ifBlank { "nothing" }}\\" \\u00B7 Tap the orb to try again",
+                                        color = mutedText,
+                                        fontSize = 12.sp,
                                         textAlign = TextAlign.Center
                                     )
                                 }
@@ -3877,6 +4048,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -3929,6 +4102,7 @@ class MainActivity : ComponentActivity() {
     private var dismissedCopiedNumber: String? = null
     private var recentsList by mutableStateOf<List<RecentCall>>(emptyList())
     private var contactsList by mutableStateOf<List<Contact>>(emptyList())
+    private var voicePersona by mutableStateOf("Breeze")
     private var voiceState by mutableStateOf(VoiceUiState())
     private var refreshTick by mutableIntStateOf(0)
     private var rolePromptShown = false
@@ -4019,6 +4193,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handleDialIntent(intent)
+        voicePersona = getSharedPreferences("idialer_prefs", MODE_PRIVATE)
+            .getString("voice_persona", "Breeze") ?: "Breeze"
         initTextToSpeech()
 
         isDefaultDialer = checkIsDefaultDialer()
@@ -4069,9 +4245,10 @@ class MainActivity : ComponentActivity() {
                     },
                     recents = recentsList,
                     contacts = contactsList,
-                    voiceState = voiceState,
+                    voiceState = voiceState.copy(voicePersona = voicePersona),
                     onVoiceFabClick = { startInstantVoiceSession() },
                     onVoiceMicClick = { handleVoiceMicClick() },
+                    onSelectVoicePersona = { persona -> updateVoicePersona(persona) },
                     onCloseVoice = { resetVoiceFlow() },
                     onVoiceDirectCall = { number, name ->
                         announceAndPlaceCall(number, name, name ?: number)
@@ -4350,40 +4527,86 @@ class MainActivity : ComponentActivity() {
     private fun canUseHeadlessRecognizer(): Boolean =
         hasRecordAudioPermission() && SpeechRecognizer.isRecognitionAvailable(this)
 
-    private fun selectMostNaturalVoice(engine: TextToSpeech) {
+    private fun isNetworkConnected(): Boolean {
+        return try {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return true
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun updateVoicePersona(persona: String) {
+        if (persona == voicePersona) return
+        voicePersona = persona
+        voiceState = voiceState.copy(voicePersona = persona)
         try {
-            val available = engine.voices ?: return
+            getSharedPreferences("idialer_prefs", MODE_PRIVATE)
+                .edit()
+                .putString("voice_persona", persona)
+                .apply()
+        } catch (_: Exception) {
+        }
+        tts?.let { engine ->
+            if (ttsReady) {
+                applyChatGptNeuralVoice(engine, persona)
+            }
+        }
+    }
+
+    private fun applyChatGptNeuralVoice(engine: TextToSpeech, persona: String) {
+        try {
+            val online = isNetworkConnected()
+            val available = engine.voices.orEmpty()
+            val preferredNames = when (persona) {
+                "Sol" -> listOf("en-in-x-end-network", "en-in-x-ahp-network", "en-us-x-iob-network", "en-gb-x-gbb-network", "en-in-x-end-local", "en-us-x-iob-local")
+                "Cove" -> listOf("en-in-x-cxx-network", "en-in-x-eef-network", "en-us-x-iom-network", "en-us-x-iol-network", "en-gb-x-gbd-network", "en-in-x-cxx-local", "en-us-x-iom-local")
+                else -> listOf("en-in-x-enc-network", "en-in-x-ene-network", "en-us-x-tpf-network", "en-us-x-sfg-network", "en-gb-x-gba-network", "en-in-x-enc-local", "en-in-x-ene-local")
+            }
+
             var bestVoice: Voice? = null
             var bestScore = Int.MIN_VALUE
+
             for (v in available) {
                 val loc = v.locale ?: continue
                 if (!loc.language.equals("en", ignoreCase = true)) continue
                 val features = v.features.orEmpty()
                 if (features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) continue
+                if (!online && v.isNetworkConnectionRequired) continue
 
+                val n = v.name.lowercase()
                 var score = 0
-                if (loc.country.equals("IN", ignoreCase = true)) score += 55
-                else if (loc.country.equals("GB", ignoreCase = true)) score += 28
-                else if (loc.country.equals("US", ignoreCase = true)) score += 24
+
+                val exactIdx = preferredNames.indexOfFirst { n.contains(it) }
+                if (exactIdx >= 0) {
+                    score += 120 - (exactIdx * 10)
+                }
+
+                if (loc.country.equals("IN", ignoreCase = true)) score += 48
+                else if (loc.country.equals("US", ignoreCase = true)) score += 40
+                else if (loc.country.equals("GB", ignoreCase = true)) score += 34
                 else score += 10
 
                 when {
-                    v.quality >= Voice.QUALITY_VERY_HIGH -> score += 48
-                    v.quality >= Voice.QUALITY_HIGH -> score += 34
+                    v.quality >= Voice.QUALITY_VERY_HIGH -> score += 52
+                    v.quality >= Voice.QUALITY_HIGH -> score += 36
                     v.quality >= Voice.QUALITY_NORMAL -> score += 12
                 }
-                if (!v.isNetworkConnectionRequired) score += 14
-                if (v.latency <= Voice.LATENCY_NORMAL) score += 6
 
-                val n = v.name.lowercase()
-                if (n.contains("enc") || n.contains("end") || n.contains("ene") || n.contains("eef") ||
-                    n.contains("cxx") || n.contains("neural") || n.contains("natural") ||
-                    n.contains("wavenet") || n.contains("studio") || n.contains("hd")
-                ) {
+                // Prefer Google's rich cloud Neural/WaveNet voices when online for ChatGPT-like warmth
+                if (online && (v.isNetworkConnectionRequired || n.contains("network"))) {
+                    score += 42
+                } else if (!online && !v.isNetworkConnectionRequired) {
                     score += 24
                 }
+
+                if (n.contains("neural") || n.contains("natural") || n.contains("wavenet") || n.contains("studio") || n.contains("hd")) {
+                    score += 28
+                }
                 if (n.contains("espeak") || n.contains("pico") || n.contains("legacy") || n.contains("compact")) {
-                    score -= 40
+                    score -= 60
                 }
 
                 if (score > bestScore) {
@@ -4391,45 +4614,78 @@ class MainActivity : ComponentActivity() {
                     bestVoice = v
                 }
             }
+
             if (bestVoice != null) {
                 engine.voice = bestVoice
+            }
+
+            // Natural human pitch & cadence (avoid artificial pitch-warping on neural voices)
+            when (persona) {
+                "Sol" -> {
+                    engine.setPitch(0.98f)
+                    engine.setSpeechRate(0.96f)
+                }
+                "Cove" -> {
+                    engine.setPitch(0.97f)
+                    engine.setSpeechRate(0.99f)
+                }
+                else -> {
+                    engine.setPitch(1.0f)
+                    engine.setSpeechRate(0.99f)
+                }
             }
         } catch (_: Exception) {
         }
     }
 
-    private fun initTextToSpeech() {
-        tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                val engine = tts ?: return@TextToSpeech
-                val res = engine.setLanguage(Locale("en", "IN"))
-                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    engine.setLanguage(Locale.US)
-                }
-                selectMostNaturalVoice(engine)
-                engine.setPitch(1.03f)
-                engine.setSpeechRate(0.94f)
-                engine.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                ttsReady = true
-                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {}
-                    override fun onDone(utteranceId: String?) {
-                        runOnUiThread { handleTtsFinished(utteranceId) }
-                    }
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        runOnUiThread { handleTtsFinished(utteranceId) }
-                    }
-                    override fun onError(utteranceId: String?, errorCode: Int) {
-                        runOnUiThread { handleTtsFinished(utteranceId) }
-                    }
-                })
+    private fun configureTtsEngine(engine: TextToSpeech) {
+        val res = engine.setLanguage(Locale("en", "IN"))
+        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+            engine.setLanguage(Locale.US)
+        }
+        applyChatGptNeuralVoice(engine, voicePersona)
+        engine.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+        )
+        ttsReady = true
+        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {}
+            override fun onDone(utteranceId: String?) {
+                runOnUiThread { handleTtsFinished(utteranceId) }
             }
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                runOnUiThread { handleTtsFinished(utteranceId) }
+            }
+            override fun onError(utteranceId: String?, errorCode: Int) {
+                runOnUiThread { handleTtsFinished(utteranceId) }
+            }
+        })
+    }
+
+    private fun initTextToSpeech(useDefaultFallback: Boolean = false) {
+        val listener = TextToSpeech.OnInitListener { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                val engine = tts ?: return@OnInitListener
+                configureTtsEngine(engine)
+            } else if (!useDefaultFallback) {
+                try { tts?.shutdown() } catch (_: Exception) {}
+                tts = null
+                initTextToSpeech(useDefaultFallback = true)
+            }
+        }
+        // Prefer Google Speech Services (far warmer neural voices than OEM engines) with clean fallback
+        tts = if (!useDefaultFallback) {
+            try {
+                TextToSpeech(this, listener, "com.google.android.tts")
+            } catch (_: Exception) {
+                TextToSpeech(this, listener)
+            }
+        } else {
+            TextToSpeech(this, listener)
         }
     }
 
@@ -4681,7 +4937,7 @@ class MainActivity : ComponentActivity() {
             speakingIndex = -1,
             bgListeningActive = false
         )
-        speakPrompt("Calling \$spokenLabel", "DO_CALL", isCallingAnnouncement = true)
+        speakPrompt("Sure, calling \$spokenLabel.", "DO_CALL", isCallingAnnouncement = true)
     }
 
     private fun handleInitialVoiceResult(spoken: List<String>) {
@@ -4692,12 +4948,13 @@ class MainActivity : ComponentActivity() {
         voiceState = VoiceUiState(
             isOpen = true,
             heardEnglish = englishHeard,
-            pendingResult = parsed
+            pendingResult = parsed,
+            voicePersona = voicePersona
         )
 
         when (parsed) {
             is VoiceResult.NoMatch -> {
-                speakPrompt("Sorry, I couldn't find a matching contact. Please try saying the name again.", "INFO_ONLY")
+                speakPrompt("Hmm, I couldn't find that contact. Try saying the name again.", "INFO_ONLY")
             }
             is VoiceResult.Number -> {
                 val chunks = listOf(
@@ -4706,32 +4963,36 @@ class MainActivity : ComponentActivity() {
                 )
                 speakChunksWithBackgroundListening(
                     chunks,
-                    "\${parsed.number} — Kya is number par call karna chahte hain?"
+                    "\${parsed.number} — Should I dial this number?"
                 )
             }
             is VoiceResult.Matches -> {
                 if (parsed.contacts.size == 1) {
                     val engName = toEnglishScript(parsed.contacts.first().name)
                     val chunks = listOf(
-                        TtsSpeechChunk(engName, 0),
-                        TtsSpeechChunk("Should I call \$engName now?", -1)
+                        TtsSpeechChunk("I found \$engName.", 0),
+                        TtsSpeechChunk("Should I call \$engName?", -1)
                     )
                     speakChunksWithBackgroundListening(
                         chunks,
-                        "\$engName — Kya inhe call karna chahte hain? Naam ya Haan bolo"
+                        "I found \$engName. Should I call them?"
                     )
                 } else {
                     val nameList = parsed.contacts.map { toEnglishScript(it.name) }
                     val chunks = buildList {
                         nameList.forEachIndexed { idx, name ->
-                            val spokenChunk = if (idx == nameList.lastIndex) "and \$name" else name
+                            val spokenChunk = when (idx) {
+                                0 -> "I found \$name"
+                                nameList.lastIndex -> "and \$name."
+                                else -> name
+                            }
                             add(TtsSpeechChunk(spokenChunk, idx))
                         }
-                        add(TtsSpeechChunk("Who would you like me to call?", -1))
+                        add(TtsSpeechChunk("Who would you like to call?", -1))
                     }
                     speakChunksWithBackgroundListening(
                         chunks,
-                        "\${nameList.joinToString(", ")} — Aap kisko call karna chahte hain?"
+                        "\${nameList.joinToString(", ")} — Who would you like to call?"
                     )
                 }
             }
@@ -4774,9 +5035,10 @@ class MainActivity : ComponentActivity() {
                 voiceState = VoiceUiState(
                     isOpen = true,
                     heardEnglish = voiceState.heardEnglish,
-                    replyEnglish = outcome.heardEnglish
+                    replyEnglish = outcome.heardEnglish,
+                    voicePersona = voicePersona
                 )
-                speakPrompt("Okay, cancelled.", "CLOSE_AFTER")
+                speakPrompt("Alright, cancelled.", "CLOSE_AFTER")
                 return true
             }
             is VoiceConfirmOutcome.Unclear -> {

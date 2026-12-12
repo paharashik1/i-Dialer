@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Mic, Phone, RotateCcw, Send, Volume2, X } from 'lucide-react';
+import { Phone, RotateCcw, Send, Sparkles, X } from 'lucide-react';
 import {
   formatNumberForSpeech,
   isLikelyTtsPromptEcho,
@@ -36,6 +36,16 @@ interface SpeechRecognitionLike {
   stop: () => void;
 }
 
+type VoicePersonaId = 'Zephyr' | 'Kore' | 'Puck';
+
+const VOICE_PERSONA_STORAGE_KEY = 'idialer_chatgpt_voice_persona_v1';
+
+const VOICE_PERSONAS: Array<{ id: VoicePersonaId; label: string; desc: string }> = [
+  { id: 'Zephyr', label: 'Breeze', desc: 'Warm' },
+  { id: 'Kore', label: 'Sol', desc: 'Calm' },
+  { id: 'Puck', label: 'Cove', desc: 'Bright' },
+];
+
 function getSpeechRecognitionCtor(): (new () => SpeechRecognitionLike) | null {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as {
@@ -47,6 +57,38 @@ function getSpeechRecognitionCtor(): (new () => SpeechRecognitionLike) | null {
 
 let speechSynthesisUnlocked = false;
 let cachedBestVoice: SpeechSynthesisVoice | null = null;
+let sharedAudioEl: HTMLAudioElement | null = null;
+
+// Client-side WAV Blob URL cache so repeated prompts play with zero delay
+const clientTtsUrlCache = new Map<string, string>();
+const MAX_CLIENT_TTS_CACHE = 40;
+
+function getSharedAudioElement(): HTMLAudioElement | null {
+  if (typeof window === 'undefined') return null;
+  if (!sharedAudioEl) {
+    sharedAudioEl = new Audio();
+    sharedAudioEl.preload = 'auto';
+  }
+  return sharedAudioEl;
+}
+
+function cacheBlobUrl(key: string, url: string): void {
+  if (clientTtsUrlCache.has(key)) return;
+  clientTtsUrlCache.set(key, url);
+  while (clientTtsUrlCache.size > MAX_CLIENT_TTS_CACHE) {
+    const oldestKey = clientTtsUrlCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldUrl = clientTtsUrlCache.get(oldestKey);
+    clientTtsUrlCache.delete(oldestKey);
+    if (oldUrl) {
+      try {
+        URL.revokeObjectURL(oldUrl);
+      } catch {
+        // Ignore
+      }
+    }
+  }
+}
 
 function pickBestNaturalWebVoice(): SpeechSynthesisVoice | null {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
@@ -62,16 +104,16 @@ function pickBestNaturalWebVoice(): SpeechSynthesisVoice | null {
     if (!lang.startsWith('en')) continue;
 
     let score = 0;
-    if (lang === 'en-in' || lang.startsWith('en-in')) score += 50;
-    else if (lang === 'en-gb') score += 30;
-    else if (lang === 'en-us') score += 25;
+    if (lang === 'en-in' || lang.startsWith('en-in')) score += 45;
+    else if (lang === 'en-us') score += 40;
+    else if (lang === 'en-gb') score += 35;
     else score += 10;
 
-    if (name.includes('natural') || name.includes('neural') || name.includes('online')) score += 45;
-    if (name.includes('neerja') || name.includes('prabhat') || name.includes('rishi') || name.includes('isha')) score += 40;
-    if (name.includes('google')) score += 32;
-    if (name.includes('samantha') || name.includes('aria') || name.includes('jenny') || name.includes('enhanced') || name.includes('premium')) score += 28;
-    if (name.includes('espeak') || name.includes('compact') || name.includes('legacy')) score -= 35;
+    if (name.includes('natural') || name.includes('neural') || name.includes('online')) score += 50;
+    if (name.includes('neerja') || name.includes('aria') || name.includes('jenny') || name.includes('ava') || name.includes('samantha')) score += 42;
+    if (name.includes('google')) score += 34;
+    if (name.includes('enhanced') || name.includes('premium')) score += 26;
+    if (name.includes('espeak') || name.includes('compact') || name.includes('legacy')) score -= 40;
 
     if (score > bestScore) {
       bestScore = score;
@@ -90,9 +132,26 @@ if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
   };
 }
 
-// Unlock browser speechSynthesis synchronously inside a direct user tap
+// Unlock HTML5 Audio + speechSynthesis synchronously inside a direct user tap
 export function unlockVoiceSpeech(): void {
   pickBestNaturalWebVoice();
+  const audio = getSharedAudioElement();
+  if (audio && !speechSynthesisUnlocked) {
+    try {
+      // Tiny silent WAV data URI unlocks iOS/Android Chrome HTML5 audio playback
+      audio.src =
+        'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+      audio.volume = 0;
+      void audio.play().then(() => {
+        audio.pause();
+        audio.volume = 1;
+      }).catch(() => {
+        audio.volume = 1;
+      });
+    } catch {
+      // Ignore
+    }
+  }
   if (speechSynthesisUnlocked) return;
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
   try {
@@ -114,6 +173,8 @@ type VoiceStage =
   | 'speaking_and_listening'
   | 'listening_confirm'
   | 'calling';
+
+type SpeechTone = 'prompt' | 'calling' | 'calm';
 
 interface SpeechChunk {
   text: string;
@@ -138,6 +199,15 @@ export function VoiceOverlay({
   onClose,
 }: VoiceOverlayProps) {
   const [stage, setStage] = useState<VoiceStage>('idle');
+  const [voicePersona, setVoicePersona] = useState<VoicePersonaId>(() => {
+    try {
+      const saved = localStorage.getItem(VOICE_PERSONA_STORAGE_KEY);
+      if (saved === 'Zephyr' || saved === 'Kore' || saved === 'Puck') return saved;
+    } catch {
+      // Ignore
+    }
+    return 'Zephyr';
+  });
   const [heardEnglish, setHeardEnglish] = useState('');
   const [interimEnglish, setInterimEnglish] = useState('');
   const [promptText, setPromptText] = useState('');
@@ -158,8 +228,19 @@ export function VoiceOverlay({
   const isTtsSpeakingRef = useRef(false);
   const activeSpokenIndexRef = useRef(-1);
   const activeChunkStartedAtRef = useRef(0);
+  const activeTtsAbortRef = useRef<AbortController | null>(null);
+  const voicePersonaRef = useRef<VoicePersonaId>(voicePersona);
 
   pendingRef.current = pendingResult;
+  voicePersonaRef.current = voicePersona;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(VOICE_PERSONA_STORAGE_KEY, voicePersona);
+    } catch {
+      // Ignore
+    }
+  }, [voicePersona]);
 
   const clearTimers = () => {
     timersRef.current.forEach((id) => window.clearTimeout(id));
@@ -195,6 +276,25 @@ export function VoiceOverlay({
     isTtsSpeakingRef.current = false;
     activeSpokenIndexRef.current = -1;
     setSpeakingIndex(-1);
+    if (activeTtsAbortRef.current) {
+      try {
+        activeTtsAbortRef.current.abort();
+      } catch {
+        // Ignore
+      }
+      activeTtsAbortRef.current = null;
+    }
+    const audio = getSharedAudioElement();
+    if (audio) {
+      audio.onended = null;
+      audio.onerror = null;
+      try {
+        audio.pause();
+        audio.currentTime = 0;
+      } catch {
+        // Ignore
+      }
+    }
     try {
       window.speechSynthesis?.cancel();
     } catch {
@@ -244,7 +344,77 @@ export function VoiceOverlay({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const speakSingleUtterance = (
+  // Fetches ChatGPT-grade neural WAV audio from our Gemini 3.8 TTS server route (with client cache)
+  const fetchNeuralTtsUrl = async (
+    text: string,
+    tone: SpeechTone,
+    signal: AbortSignal
+  ): Promise<string | null> => {
+    const voice = voicePersonaRef.current;
+    const key = `${voice}|${tone}|${text}`;
+    const cached = clientTtsUrlCache.get(key);
+    if (cached) return cached;
+
+    try {
+      const resp = await fetch('/api/voice/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, voice, tone }),
+        signal,
+      });
+      if (!resp.ok) return null;
+      const contentType = resp.headers.get('content-type') || '';
+      if (!contentType.includes('audio')) return null;
+      const blob = await resp.blob();
+      if (blob.size < 100) return null;
+      const url = URL.createObjectURL(blob);
+      cacheBlobUrl(key, url);
+      return url;
+    } catch {
+      return null;
+    }
+  };
+
+  const playAudioUrl = (
+    url: string,
+    expectedSession: number,
+    isCallingAnnouncement: boolean,
+    onDone: () => void
+  ): boolean => {
+    const audio = getSharedAudioElement();
+    if (!audio) return false;
+
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      audio.onended = null;
+      audio.onerror = null;
+      if (sessionIdRef.current !== expectedSession) return;
+      schedule(() => {
+        if (sessionIdRef.current === expectedSession) onDone();
+      }, isCallingAnnouncement ? 140 : 120);
+    };
+
+    const fallbackId = schedule(finish, isCallingAnnouncement ? 4200 : 7500);
+    audio.onended = () => {
+      window.clearTimeout(fallbackId);
+      finish();
+    };
+    audio.onerror = () => {
+      window.clearTimeout(fallbackId);
+      finish();
+    };
+    audio.volume = 1;
+    audio.src = url;
+    void audio.play().catch(() => {
+      window.clearTimeout(fallbackId);
+      finish();
+    });
+    return true;
+  };
+
+  const speakBrowserFallback = (
     message: string,
     expectedSession: number,
     isCallingAnnouncement: boolean,
@@ -253,7 +423,7 @@ export function VoiceOverlay({
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       schedule(() => {
         if (sessionIdRef.current === expectedSession) onDone();
-      }, isCallingAnnouncement ? 750 : 900);
+      }, isCallingAnnouncement ? 700 : 850);
       return;
     }
 
@@ -269,8 +439,8 @@ export function VoiceOverlay({
       } else {
         utter.lang = 'en-IN';
       }
-      utter.rate = 0.94;
-      utter.pitch = 1.03;
+      utter.rate = 0.98;
+      utter.pitch = 1.0;
       utter.volume = 1;
 
       let finished = false;
@@ -280,12 +450,12 @@ export function VoiceOverlay({
         if (sessionIdRef.current !== expectedSession) return;
         schedule(() => {
           if (sessionIdRef.current === expectedSession) onDone();
-        }, isCallingAnnouncement ? 180 : 160);
+        }, isCallingAnnouncement ? 160 : 140);
       };
 
       const fallbackMs = isCallingAnnouncement
-        ? Math.min(2800, Math.max(1200, message.length * 80 + 500))
-        : Math.min(4500, Math.max(1200, message.length * 90 + 700));
+        ? Math.min(2800, Math.max(1100, message.length * 80 + 450))
+        : Math.min(4500, Math.max(1100, message.length * 88 + 650));
       const fallbackId = schedule(finish, fallbackMs);
 
       utter.onend = () => {
@@ -301,14 +471,38 @@ export function VoiceOverlay({
     } catch {
       schedule(() => {
         if (sessionIdRef.current === expectedSession) onDone();
-      }, 650);
+      }, 600);
     }
+  };
+
+  const speakSingleUtterance = (
+    message: string,
+    expectedSession: number,
+    tone: SpeechTone,
+    onDone: () => void,
+    prefetchedPromise?: Promise<string | null>
+  ) => {
+    const isCallingAnnouncement = tone === 'calling';
+    const controller = new AbortController();
+    activeTtsAbortRef.current = controller;
+
+    const audioPromise =
+      prefetchedPromise ?? fetchNeuralTtsUrl(message, tone, controller.signal);
+
+    void audioPromise.then((url) => {
+      if (sessionIdRef.current !== expectedSession || controller.signal.aborted) return;
+      if (url && playAudioUrl(url, expectedSession, isCallingAnnouncement, onDone)) {
+        return;
+      }
+      speakBrowserFallback(message, expectedSession, isCallingAnnouncement, onDone);
+    });
   };
 
   const speakThen = (
     message: string,
     expectedSession: number,
     nextStage: 'speaking_prompt' | 'calling',
+    tone: SpeechTone,
     onDone: () => void
   ) => {
     stopRecognitionOnly();
@@ -318,7 +512,7 @@ export function VoiceOverlay({
     activeSpokenIndexRef.current = -1;
     setSpeakingIndex(-1);
 
-    speakSingleUtterance(message, expectedSession, nextStage === 'calling', () => {
+    speakSingleUtterance(message, expectedSession, tone, () => {
       isTtsSpeakingRef.current = false;
       onDone();
     });
@@ -335,7 +529,7 @@ export function VoiceOverlay({
     setInterimEnglish('');
     setStatusNote(null);
     setCallingBanner(callMsg);
-    speakThen(`Calling ${spokenLabel}`, mySession, 'calling', () => {
+    speakThen(`Sure, calling ${spokenLabel}.`, mySession, 'calling', 'calling', () => {
       setStage('idle');
       setCallingBanner(null);
       onClose();
@@ -343,7 +537,8 @@ export function VoiceOverlay({
     });
   };
 
-  // Speaks each result name one by one + asks who to call, while background listening stays ON for barge-in
+  // Speaks each result name one by one + asks who to call, while pre-fetching all neural audio chunks in parallel
+  // and keeping Background Listening ON for instant ChatGPT-style barge-in
   const speakChunksWithBackgroundListening = (
     chunks: SpeechChunk[],
     displayPrompt: string,
@@ -354,17 +549,24 @@ export function VoiceOverlay({
     bgRestartCountRef.current = 0;
     isTtsSpeakingRef.current = true;
 
+    const batchAbort = new AbortController();
+    activeTtsAbortRef.current = batchAbort;
+
+    // Pre-fetch every chunk's Gemini neural TTS audio concurrently for seamless zero-gap speech
+    const prefetched = chunks.map((chunk) =>
+      fetchNeuralTtsUrl(chunk.text, 'prompt', batchAbort.signal)
+    );
+
     // Start background listening concurrently so user can speak mid-speech ("bolte bolte") or after
     startBackgroundConfirmListening(expectedSession);
 
     const playChunk = (idx: number) => {
-      if (sessionIdRef.current !== expectedSession) return;
+      if (sessionIdRef.current !== expectedSession || batchAbort.signal.aborted) return;
       if (idx >= chunks.length) {
         isTtsSpeakingRef.current = false;
         activeSpokenIndexRef.current = -1;
         setSpeakingIndex(-1);
         setStage('listening_confirm');
-        // Ensure background listening is still running after TTS completes
         if (!recRef.current) {
           startBackgroundConfirmListening(expectedSession);
         }
@@ -376,9 +578,16 @@ export function VoiceOverlay({
       activeChunkStartedAtRef.current = Date.now();
       setSpeakingIndex(chunk.contactIndex);
 
-      speakSingleUtterance(chunk.text, expectedSession, false, () => {
-        if (sessionIdRef.current !== expectedSession) return;
-        playChunk(idx + 1);
+      void prefetched[idx].then((url) => {
+        if (sessionIdRef.current !== expectedSession || batchAbort.signal.aborted) return;
+        const advance = () => {
+          if (sessionIdRef.current !== expectedSession || batchAbort.signal.aborted) return;
+          playChunk(idx + 1);
+        };
+        if (url && playAudioUrl(url, expectedSession, false, advance)) {
+          return;
+        }
+        speakBrowserFallback(chunk.text, expectedSession, false, advance);
       });
     };
 
@@ -394,7 +603,7 @@ export function VoiceOverlay({
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
       setStage('idle');
-      setStatusNote('Is browser me mic voice API nahi hai — neeche text me bolo ya likho.');
+      setStatusNote('Is browser me mic voice API nahi hai — neeche naam ya number likho.');
       return;
     }
 
@@ -427,7 +636,7 @@ export function VoiceOverlay({
           schedule(() => {
             if (mySession !== sessionIdRef.current) return;
             handleInitialAlternatives(alts, mySession);
-          }, 200);
+          }, 180);
         }
       };
 
@@ -438,9 +647,9 @@ export function VoiceOverlay({
         if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
           setStatusNote('Microphone permission allow karo, ya neeche type karo.');
         } else if (ev.error === 'no-speech') {
-          setStatusNote('Kuch sunai nahi diya — Mic par tap karke dobara bolo.');
+          setStatusNote('Kuch sunai nahi diya — orb par tap karke dobara bolo.');
         } else {
-          setStatusNote('Voice sunne me dikkat aayi — Mic par dobara tap karo.');
+          setStatusNote('Voice sunne me dikkat aayi — orb par tap karo.');
         }
       };
 
@@ -453,7 +662,7 @@ export function VoiceOverlay({
           schedule(() => {
             if (mySession !== sessionIdRef.current) return;
             handleInitialAlternatives([cleaned], mySession);
-          }, 180);
+          }, 160);
         } else {
           setStage('idle');
         }
@@ -464,7 +673,7 @@ export function VoiceOverlay({
       rec.start();
     } catch {
       setStage('idle');
-      setStatusNote('Mic start nahi ho paaya — Mic tap karo ya neeche likho.');
+      setStatusNote('Mic start nahi ho paaya — orb tap karo ya neeche likho.');
     }
   };
 
@@ -507,7 +716,7 @@ export function VoiceOverlay({
           setReplyEnglish(outcome.heardEnglish);
           setPendingResult(null);
           pendingRef.current = null;
-          speakThen('Okay, cancelled.', nextSession, 'speaking_prompt', () => {
+          speakThen('Alright, cancelled.', nextSession, 'speaking_prompt', 'calm', () => {
             setStage('idle');
             onClose();
           });
@@ -529,14 +738,12 @@ export function VoiceOverlay({
               return;
             }
           }
-          // Immediate barge-in or post-speech match! Stop TTS, show "Calling <Name>" and dial.
           resolved = true;
           setReplyEnglish(outcome.heardEnglish);
           announceAndCall(outcome.number, outcome.name);
           return;
         }
 
-        // Only complain about unclear reply once TTS has finished and user gave a final utterance
         if (isFinal && !speakingNow) {
           const lower = alts.join(' ').toLowerCase();
           if (
@@ -545,6 +752,7 @@ export function VoiceOverlay({
             lower.includes('would you like me to call') ||
             lower.includes('should i call') ||
             lower.includes('should i dial') ||
+            lower.includes('i found') ||
             lower.includes('call this number')
           ) {
             return;
@@ -585,7 +793,6 @@ export function VoiceOverlay({
           setStatusNote('Microphone permission allow karo, ya contact par tap karo.');
           return;
         }
-        // Auto-restart background listening seamlessly if TTS is still speaking or user hasn't replied yet
         if (
           (isTtsSpeakingRef.current || bgRestartCountRef.current < 3) &&
           pendingRef.current &&
@@ -599,7 +806,7 @@ export function VoiceOverlay({
           }, 260);
         } else if (!isTtsSpeakingRef.current) {
           setStage('idle');
-          setStatusNote('Mic tap karke naam bolo ya contact par tap karo.');
+          setStatusNote('Orb par tap karke naam bolo ya contact par tap karo.');
         }
       };
 
@@ -657,9 +864,10 @@ export function VoiceOverlay({
 
     if (parsed.kind === 'no_match') {
       speakThen(
-        "Sorry, I couldn't find a matching contact. Please try saying the name again.",
+        "Hmm, I couldn't find that contact. Try saying the name again.",
         expectedSession,
         'speaking_prompt',
+        'calm',
         () => {
           setStage('idle');
         }
@@ -674,7 +882,7 @@ export function VoiceOverlay({
       ];
       speakChunksWithBackgroundListening(
         chunks,
-        `${parsed.number} — Kya is number par call karna chahte hain?`,
+        `${parsed.number} — Should I dial this number?`,
         expectedSession
       );
       return;
@@ -683,29 +891,34 @@ export function VoiceOverlay({
     if (parsed.contacts.length === 1) {
       const targetName = toEnglishScript(parsed.contacts[0].name);
       const chunks: SpeechChunk[] = [
-        { text: targetName, contactIndex: 0 },
-        { text: `Should I call ${targetName} now?`, contactIndex: -1 },
+        { text: `I found ${targetName}.`, contactIndex: 0 },
+        { text: `Should I call ${targetName}?`, contactIndex: -1 },
       ];
       speakChunksWithBackgroundListening(
         chunks,
-        `${targetName} — Kya inhe call karna chahte hain? Naam ya "Haan" bolo`,
+        `I found ${targetName}. Should I call them?`,
         expectedSession
       );
       return;
     }
 
-    // Multiple matches: speak every contact name naturally ("..., and ..."), then ask who to call
+    // Multiple matches: speak every contact name naturally like ChatGPT Voice, then ask who to call
     const nameList = parsed.contacts.map((c) => toEnglishScript(c.name));
     const chunks: SpeechChunk[] = [
       ...nameList.map((n, idx) => ({
-        text: idx === nameList.length - 1 ? `and ${n}` : n,
+        text:
+          idx === 0
+            ? `I found ${n}`
+            : idx === nameList.length - 1
+              ? `and ${n}.`
+              : n,
         contactIndex: idx,
       })),
-      { text: 'Who would you like me to call?', contactIndex: -1 },
+      { text: 'Who would you like to call?', contactIndex: -1 },
     ];
     speakChunksWithBackgroundListening(
       chunks,
-      `${nameList.join(', ')} — Aap kisko call karna chahte hain?`,
+      `${nameList.join(', ')} — Who would you like to call?`,
       expectedSession
     );
   };
@@ -724,7 +937,7 @@ export function VoiceOverlay({
     if (outcome.kind === 'cancel') {
       setPendingResult(null);
       pendingRef.current = null;
-      speakThen('Cancelled.', expectedSession, 'speaking_prompt', () => {
+      speakThen('Alright, cancelled.', expectedSession, 'speaking_prompt', 'calm', () => {
         setStage('idle');
         onClose();
       });
@@ -738,7 +951,7 @@ export function VoiceOverlay({
 
     setStage('idle');
     setStatusNote(
-      `Reply clear nahi tha ("${outcome.heardEnglish || 'nothing'}"). Contact ka naam ya number (1, 2…) bolo.`
+      `Samajh nahi aaya ("${outcome.heardEnglish || 'nothing'}"). Contact ka naam ya number (1, 2…) bolo.`
     );
   };
 
@@ -770,29 +983,72 @@ export function VoiceOverlay({
     }
   };
 
+  const handleOrbTap = () => {
+    unlockVoiceSpeech();
+    if (stage === 'calling') return;
+    if (stage === 'speaking_and_listening') {
+      // Interrupt AI speech right away (just like ChatGPT Voice Mode tap-to-interrupt)
+      stopTtsOnly();
+      setStage('listening_confirm');
+      if (!recRef.current) {
+        bgRestartCountRef.current = 0;
+        startBackgroundConfirmListening(sessionIdRef.current);
+      }
+      return;
+    }
+    if (isListening || stage === 'speaking_prompt') {
+      stopAll();
+      setStage('idle');
+    } else if (pendingResult && pendingResult.kind !== 'no_match') {
+      bgRestartCountRef.current = 0;
+      const s = ++sessionIdRef.current;
+      startBackgroundConfirmListening(s);
+    } else {
+      startCommandListening();
+    }
+  };
+
   if (!open) return null;
 
   const isListening =
     stage === 'listening_command' ||
     stage === 'listening_confirm' ||
     stage === 'speaking_and_listening';
+  const isSpeaking =
+    stage === 'speaking_prompt' ||
+    stage === 'speaking_and_listening' ||
+    stage === 'calling';
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/55 backdrop-blur-xs sm:items-center sm:p-4"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-md sm:items-center sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="Voice dialer"
+      aria-label="AI Voice Assistant"
       onClick={(e) => {
-        if (e.target === e.currentTarget) handleClose();
+        if (e.target === e.currentTarget && stage !== 'calling') handleClose();
       }}
     >
-      <div className="flex max-h-[86dvh] w-full max-w-md flex-col overflow-hidden rounded-t-3xl bg-[#F2F2F7] px-5 pt-3 pb-5 shadow-2xl sm:rounded-3xl dark:bg-[#1C1C1E]">
-        {/* Grab handle & header */}
-        <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-black/15 sm:hidden dark:bg-white/20" />
-        <div className="flex items-center justify-between pb-1">
-          <div className="flex items-center gap-2">
-            {(pendingResult || heardEnglish) && stage !== 'calling' && (
+      <div className="relative flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[32px] border border-white/10 bg-[#090B10] px-5 pt-3 pb-5 text-white shadow-[0_24px_80px_rgba(0,0,0,0.85)] sm:rounded-[32px]">
+        {/* Ambient ChatGPT radial backdrop glow */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-24 left-1/2 h-72 w-72 -translate-x-1/2 rounded-full blur-3xl transition-colors duration-700"
+          style={{
+            background:
+              stage === 'calling'
+                ? 'radial-gradient(circle, rgba(52,199,89,0.28) 0%, rgba(52,199,89,0) 70%)'
+                : isSpeaking
+                  ? 'radial-gradient(circle, rgba(56,189,248,0.34) 0%, rgba(14,165,233,0) 72%)'
+                  : 'radial-gradient(circle, rgba(59,130,246,0.26) 0%, rgba(59,130,246,0) 72%)',
+          }}
+        />
+
+        {/* Top grab handle & minimal controls */}
+        <div className="relative z-10 mx-auto mb-2 h-1 w-10 rounded-full bg-white/15 sm:hidden" />
+        <div className="relative z-10 flex items-center justify-between gap-2 pb-1">
+          <div className="flex items-center gap-1.5">
+            {(pendingResult || heardEnglish) && stage !== 'calling' ? (
               <button
                 type="button"
                 onClick={() => {
@@ -800,161 +1056,189 @@ export function VoiceOverlay({
                   resetUiState();
                   startCommandListening();
                 }}
-                className="flex items-center gap-1 rounded-full px-2.5 py-1.5 text-xs font-semibold text-[#0A84FF] hover:bg-[#0A84FF]/10"
+                className="flex items-center gap-1 rounded-full bg-white/10 px-3 py-1.5 text-xs font-medium text-white/90 transition-colors hover:bg-white/15"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 Retry
               </button>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-1 text-xs font-medium text-sky-300/90">
+                <Sparkles className="h-3.5 w-3.5" />
+                Voice Mode
+              </span>
             )}
           </div>
+
+          {/* ChatGPT-style Voice Persona Picker */}
+          {stage !== 'calling' && (
+            <div className="inline-flex items-center rounded-full bg-white/8 p-0.5">
+              {VOICE_PERSONAS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setVoicePersona(p.id)}
+                  className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    voicePersona === p.id
+                      ? 'bg-sky-400/25 text-sky-200'
+                      : 'text-white/55 hover:text-white/85'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          )}
+
           <button
             type="button"
             onClick={handleClose}
             aria-label="Close voice"
-            className="flex h-9 w-9 items-center justify-center rounded-full bg-black/5 text-[#636366] hover:bg-black/10 dark:bg-white/10 dark:text-[#AEAEB2]"
+            className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white/75 transition-colors hover:bg-white/15 hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto py-2">
+        <div className="relative z-10 flex-1 overflow-y-auto py-2">
           {/* Calling Confirmation Banner */}
           {callingBanner && (
-            <div className="mb-3 flex items-center justify-center gap-2.5 rounded-2xl bg-[#34C759] px-4 py-3.5 text-white shadow-md">
-              <Phone className="h-5 w-5 fill-current" />
-              <span className="text-base font-bold tracking-tight">{callingBanner}</span>
+            <div className="mb-4 flex items-center justify-center gap-2.5 rounded-2xl bg-[#34C759]/20 px-4 py-3 text-emerald-300 ring-1 ring-[#34C759]/40">
+              <Phone className="h-4 w-4 fill-current" />
+              <span className="text-base font-semibold tracking-tight">{callingBanner}</span>
             </div>
           )}
 
-          {/* Glowing Mic Indicator */}
-          <div className="flex flex-col items-center py-3 text-center">
-            <div className="relative flex items-center justify-center">
-              {(isListening || stage === 'speaking_prompt' || stage === 'calling') && (
-                <span
-                  aria-hidden="true"
-                  className={`voice-mic-glow-ring pointer-events-none absolute inset-0 rounded-full blur-md ${
-                    stage === 'calling' || stage === 'speaking_prompt'
-                      ? 'bg-[#34C759]'
-                      : stage === 'speaking_and_listening'
-                        ? 'bg-[#FF3B30]'
-                        : 'bg-[#0A84FF]'
-                  }`}
-                />
+          {/* ChatGPT Iconic Fluid Sky-Blue Breathing Voice Orb */}
+          <div className="flex flex-col items-center py-5 text-center">
+            <div className="relative flex h-40 w-40 items-center justify-center">
+              {(isListening || isSpeaking) && (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="chatgpt-orb-ripple pointer-events-none absolute inset-4 rounded-full border border-sky-300/35"
+                    style={{
+                      borderColor:
+                        stage === 'calling'
+                          ? 'rgba(52, 199, 89, 0.45)'
+                          : 'rgba(125, 211, 252, 0.38)',
+                    }}
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="chatgpt-orb-ripple pointer-events-none absolute inset-4 rounded-full border"
+                    style={{
+                      animationDelay: '0.9s',
+                      borderColor:
+                        stage === 'calling'
+                          ? 'rgba(52, 199, 89, 0.30)'
+                          : 'rgba(56, 189, 248, 0.25)',
+                    }}
+                  />
+                </>
               )}
+
               <button
                 type="button"
-                onClick={() => {
-                  unlockVoiceSpeech();
-                  if (stage === 'calling') return;
-                  if (stage === 'speaking_and_listening') {
-                    // Stop reading out names and keep listening right away
-                    stopTtsOnly();
-                    setStage('listening_confirm');
-                    if (!recRef.current) {
-                      bgRestartCountRef.current = 0;
-                      startBackgroundConfirmListening(sessionIdRef.current);
-                    }
-                    return;
-                  }
-                  if (isListening || stage === 'speaking_prompt') {
-                    stopAll();
-                    setStage('idle');
-                  } else if (pendingResult && pendingResult.kind !== 'no_match') {
-                    bgRestartCountRef.current = 0;
-                    const s = ++sessionIdRef.current;
-                    startBackgroundConfirmListening(s);
-                  } else {
-                    startCommandListening();
-                  }
-                }}
-                aria-label={isListening ? 'Stop listening' : 'Listen now'}
-                className={`relative flex h-20 w-20 items-center justify-center rounded-full text-white shadow-lg transition-transform duration-150 active:scale-95 ${
-                  stage === 'calling' || stage === 'speaking_prompt'
-                    ? 'bg-[#34C759]'
+                onClick={handleOrbTap}
+                aria-label={isListening ? 'Tap to interrupt or pause' : 'Tap to speak'}
+                className={`relative h-32 w-32 overflow-hidden rounded-full shadow-[0_0_50px_rgba(56,189,248,0.45)] transition-transform duration-300 active:scale-95 ${
+                  isSpeaking
+                    ? 'chatgpt-orb-speak'
                     : isListening
-                      ? 'bg-[#FF3B30]'
-                      : 'bg-gradient-to-br from-[#0A84FF] to-[#32ADE6]'
+                      ? 'chatgpt-orb-breathe'
+                      : ''
                 }`}
+                style={{
+                  background:
+                    stage === 'calling'
+                      ? 'radial-gradient(circle at 35% 30%, #bbf7d0 0%, #34c759 48%, #047857 100%)'
+                      : 'radial-gradient(circle at 32% 28%, #f8fafc 0%, #bae6fd 28%, #38bdf8 60%, #1d4ed8 100%)',
+                  boxShadow:
+                    stage === 'calling'
+                      ? '0 0 55px rgba(52,199,89,0.52), inset 0 0 28px rgba(255,255,255,0.45)'
+                      : '0 0 58px rgba(56,189,248,0.46), inset 0 0 30px rgba(255,255,255,0.55)',
+                }}
               >
-                {stage === 'calling' ? (
-                  <Phone className="h-8 w-8 fill-current" />
-                ) : stage === 'speaking_prompt' ? (
-                  <Volume2 className="h-8 w-8" />
-                ) : (
-                  <Mic className="h-8 w-8" />
+                {/* Swirling internal ChatGPT-like cloud layer */}
+                <span
+                  aria-hidden="true"
+                  className="chatgpt-orb-cloud pointer-events-none absolute -inset-4 opacity-75 blur-md"
+                  style={{
+                    background:
+                      stage === 'calling'
+                        ? 'conic-gradient(from 0deg, rgba(255,255,255,0.7), rgba(16,185,129,0.2), rgba(187,247,208,0.75), rgba(5,150,105,0.25), rgba(255,255,255,0.7))'
+                        : 'conic-gradient(from 0deg, rgba(255,255,255,0.82), rgba(14,165,233,0.18), rgba(186,230,253,0.78), rgba(37,99,235,0.28), rgba(255,255,255,0.82))',
+                  }}
+                />
+                {stage === 'calling' && (
+                  <span className="relative z-10 flex h-full w-full items-center justify-center">
+                    <Phone className="h-9 w-9 fill-current text-white drop-shadow" />
+                  </span>
                 )}
               </button>
             </div>
 
-            <p className="mt-3.5 text-base font-semibold text-black dark:text-white">
-              {stage === 'listening_command' && 'Sun raha hoon… naam ya number bolo'}
-              {stage === 'speaking_prompt' && 'Bol raha hoon…'}
-              {stage === 'speaking_and_listening' &&
-                'Naam bol raha hoon · Mic ON hai, beech me bhi naam bolo'}
-              {stage === 'listening_confirm' && 'Kisko call karna hai? Naam bolo…'}
+            <p className="mt-2 text-base font-medium tracking-tight text-white/95">
+              {stage === 'listening_command' && 'Listening… say a name or number'}
+              {stage === 'speaking_prompt' && 'Speaking…'}
+              {stage === 'speaking_and_listening' && 'Speaking · interrupt anytime'}
+              {stage === 'listening_confirm' && 'Who would you like to call?'}
               {stage === 'calling' && (callingBanner ?? 'Calling…')}
               {stage === 'idle' &&
                 (pendingResult && pendingResult.kind !== 'no_match'
-                  ? 'Mic tap karke contact ka naam bolo'
-                  : 'Mic tap karke dobara bolo')}
+                  ? 'Tap orb & say a name'
+                  : 'Tap orb to speak')}
             </p>
 
             {bgListeningActive &&
               (stage === 'speaking_and_listening' || stage === 'listening_confirm') && (
-                <p className="mt-1 text-xs font-semibold text-[#FF3B30]">
-                  Background Listening ON
+                <p className="mt-1 text-[11px] font-medium text-sky-300/80">
+                  Live listening active
                 </p>
               )}
 
             {interimEnglish && isListening && (
-              <p className="mt-2 rounded-lg bg-[#0A84FF]/12 px-3 py-1 text-sm font-medium text-[#0A84FF]">
+              <p className="mt-2.5 rounded-full bg-sky-400/15 px-3.5 py-1 text-sm font-medium text-sky-200">
                 &ldquo;{interimEnglish}&rdquo;
               </p>
             )}
 
-            {heardEnglish && stage !== 'listening_command' && stage !== 'calling' && (
-              <p className="mt-1.5 text-xs text-[#8E8E93]">
-                Searched:{' '}
-                <span className="font-medium text-black dark:text-white">
-                  &ldquo;{heardEnglish}&rdquo;
-                </span>
-              </p>
-            )}
-
             {promptText && stage !== 'calling' && (
-              <p className="mt-2 max-w-sm rounded-xl bg-white px-3.5 py-2 text-sm font-medium text-black dark:bg-[#2C2C2E] dark:text-white">
+              <p className="mt-3 max-w-xs text-sm leading-relaxed text-white/75">
                 {promptText}
               </p>
             )}
 
-            {replyEnglish && stage !== 'calling' && (
-              <p className="mt-1.5 text-xs text-[#8E8E93]">
-                Reply:{' '}
-                <span className="font-medium text-black dark:text-white">
-                  &ldquo;{replyEnglish}&rdquo;
-                </span>
+            {heardEnglish && stage !== 'listening_command' && stage !== 'calling' && (
+              <p className="mt-1.5 text-xs text-white/45">
+                Heard: <span className="text-white/80">&ldquo;{heardEnglish}&rdquo;</span>
+                {replyEnglish ? (
+                  <>
+                    {' · '}You: <span className="text-white/80">&ldquo;{replyEnglish}&rdquo;</span>
+                  </>
+                ) : null}
               </p>
             )}
 
             {statusNote && (
-              <p className="mt-2 max-w-sm text-xs text-[#FF3B30]">{statusNote}</p>
+              <p className="mt-2 max-w-xs text-xs text-amber-300/90">{statusNote}</p>
             )}
           </div>
 
-          {/* English-Script Numbered Match Cards */}
+          {/* Sleek Dark Glass Match Cards */}
           {pendingResult && stage !== 'calling' && (
             <div className="my-2 space-y-2.5">
               {pendingResult.kind === 'number' && (
-                <div className="overflow-hidden rounded-2xl bg-white p-4 dark:bg-[#2C2C2E]">
-                  <p className="text-xs font-medium text-[#8E8E93]">Detected Number</p>
-                  <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-black dark:text-white">
+                <div className="overflow-hidden rounded-2xl border border-white/10 bg-white/[0.06] p-4">
+                  <p className="text-xs font-medium text-white/50">Detected Number</p>
+                  <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-white">
                     {pendingResult.number}
                   </p>
                   <div className="mt-3 grid grid-cols-2 gap-2.5">
                     <button
                       type="button"
                       onClick={handleReset}
-                      className="flex items-center justify-center gap-1.5 rounded-xl bg-[#F2F2F7] py-2.5 text-sm font-semibold text-[#FF3B30] dark:bg-[#3A3A3C]"
+                      className="flex items-center justify-center gap-1.5 rounded-xl bg-white/10 py-2.5 text-sm font-semibold text-white/85 hover:bg-white/15"
                     >
                       <X className="h-4 w-4" />
                       Cancel
@@ -989,7 +1273,7 @@ export function VoiceOverlay({
               )}
 
               {pendingResult.kind === 'matches' && (
-                <div className="overflow-hidden rounded-2xl bg-white dark:bg-[#2C2C2E]">
+                <div className="overflow-hidden rounded-2xl border border-white/10 bg-white/[0.06]">
                   {pendingResult.contacts.map((c, idx) => {
                     const engName = toEnglishScript(c.name);
                     const isBeingSpoken = speakingIndex === idx;
@@ -998,17 +1282,17 @@ export function VoiceOverlay({
                         <div
                           className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full font-mono text-sm font-bold transition-colors ${
                             isBeingSpoken
-                              ? 'bg-[#34C759] text-white'
-                              : 'bg-[#0A84FF]/15 text-[#0A84FF]'
+                              ? 'bg-sky-400 text-[#090B10]'
+                              : 'bg-white/12 text-sky-300'
                           }`}
                         >
                           {idx + 1}
                         </div>
                         <div className="min-w-0 flex-1">
-                          <p className="truncate text-[16px] font-semibold text-black dark:text-white">
+                          <p className="truncate text-[15px] font-semibold text-white">
                             {engName}
                           </p>
-                          <p className="font-mono text-xs tabular-nums text-[#8E8E93]">
+                          <p className="font-mono text-xs tabular-nums text-white/55">
                             {c.number}
                           </p>
                         </div>
@@ -1021,9 +1305,7 @@ export function VoiceOverlay({
                     return (
                       <div
                         key={c.id}
-                        className={
-                          isBeingSpoken ? 'bg-[#34C759]/10 dark:bg-[#34C759]/15' : undefined
-                        }
+                        className={isBeingSpoken ? 'bg-sky-400/15' : undefined}
                       >
                         {useRealTelLinks ? (
                           <a
@@ -1032,7 +1314,7 @@ export function VoiceOverlay({
                               onCall(c.number, c.name, false);
                               handleClose();
                             }}
-                            className="flex items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-black/5 dark:hover:bg-white/5"
+                            className="flex items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-white/[0.06]"
                           >
                             {rowContent}
                           </a>
@@ -1043,13 +1325,13 @@ export function VoiceOverlay({
                               unlockVoiceSpeech();
                               announceAndCall(c.number, c.name);
                             }}
-                            className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-black/5 dark:hover:bg-white/5"
+                            className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-white/[0.06]"
                           >
                             {rowContent}
                           </button>
                         )}
                         {idx < pendingResult.contacts.length - 1 && (
-                          <div className="ml-14 h-px bg-[#E5E5EA] dark:bg-[#3A3A3C]" />
+                          <div className="ml-14 h-px bg-white/10" />
                         )}
                       </div>
                     );
@@ -1058,12 +1340,10 @@ export function VoiceOverlay({
               )}
 
               {pendingResult.kind === 'no_match' && (
-                <div className="rounded-2xl bg-white p-4 text-center dark:bg-[#2C2C2E]">
-                  <p className="text-sm font-semibold text-black dark:text-white">
-                    No matching contact found
-                  </p>
-                  <p className="mt-1 text-xs text-[#8E8E93]">
-                    Heard: &ldquo;{heardEnglish || 'nothing'}&rdquo; · Naam ya number dobara bolo
+                <div className="rounded-2xl border border-white/10 bg-white/[0.06] p-4 text-center">
+                  <p className="text-sm font-semibold text-white">No matching contact found</p>
+                  <p className="mt-1 text-xs text-white/55">
+                    Heard: &ldquo;{heardEnglish || 'nothing'}&rdquo; · Tap the orb to try again
                   </p>
                 </div>
               )}
@@ -1071,24 +1351,24 @@ export function VoiceOverlay({
           )}
         </div>
 
-        {/* Quick text fallback input */}
+        {/* Minimal text fallback input */}
         {stage !== 'calling' && (
-          <form onSubmit={handleManualSubmit} className="mt-2 flex items-center gap-2">
+          <form onSubmit={handleManualSubmit} className="relative z-10 mt-2 flex items-center gap-2">
             <input
               type="text"
               value={typedInput}
               onChange={(e) => setTypedInput(e.target.value)}
               placeholder={
                 pendingResult && pendingResult.kind !== 'no_match'
-                  ? 'Confirm: name, 1, 2, yes…'
+                  ? 'Say or type name, 1, 2, yes…'
                   : 'Or type name / number…'
               }
-              className="flex-1 rounded-xl bg-white px-3.5 py-2.5 text-sm text-black placeholder:text-[#8E8E93] focus:outline-2 focus:outline-[#0A84FF] dark:bg-[#2C2C2E] dark:text-white"
+              className="flex-1 rounded-full border border-white/10 bg-white/[0.08] px-4 py-2.5 text-sm text-white placeholder:text-white/40 focus:border-sky-400/60 focus:outline-none"
             />
             <button
               type="submit"
               aria-label="Send voice command"
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#0A84FF] text-white hover:opacity-90"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-sky-500 text-white transition-opacity hover:opacity-90"
             >
               <Send className="h-4 w-4" />
             </button>
