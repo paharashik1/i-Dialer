@@ -23,6 +23,7 @@ import {
 import {
   SettingsSheet,
   type CallBehavior,
+  type ThemeMode,
 } from './components/SettingsSheet';
 import { VoiceTab } from './components/VoiceTab';
 import { playDtmfTone } from './dtmfAudio';
@@ -39,23 +40,29 @@ type TabKey = 'recents' | 'contacts' | 'keypad' | 'voice';
 // Clean v3 keys so old sample/demo contacts are never shown
 const CONTACTS_STORAGE_KEY = 'idialer_contacts_v3';
 const RECENTS_STORAGE_KEY = 'idialer_recents_v3';
-const THEME_STORAGE_KEY = 'idialer_theme_v1';
+const THEME_STORAGE_KEY = 'idialer_theme_mode_v2';
 const CALL_MODE_STORAGE_KEY = 'idialer_call_mode_v1';
 
 export default function App() {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const isOnline = useOnlineStatus();
 
-  const [darkMode, setDarkMode] = useState<boolean>(() => {
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     try {
       const saved = localStorage.getItem(THEME_STORAGE_KEY);
-      if (saved === 'dark') return true;
-      if (saved === 'light') return false;
-      return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+      if (saved === 'system' || saved === 'light' || saved === 'dark') return saved;
     } catch {
-      return false;
+      // Ignore storage errors
     }
+    return 'system';
   });
+
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+  });
+
+  const darkMode = themeMode === 'system' ? systemPrefersDark : themeMode === 'dark';
 
   const [callBehavior, setCallBehavior] = useState<CallBehavior>(() => {
     try {
@@ -108,6 +115,7 @@ export default function App() {
   const dialingTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const vcfInputRef = useRef<HTMLInputElement | null>(null);
+  const lastPosterThemeRef = useRef<number>(-1);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -116,17 +124,29 @@ export default function App() {
   };
 
   useEffect(() => {
+    const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
+    if (!mq) return;
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    setSystemPrefersDark(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
       metaTheme.setAttribute('content', darkMode ? '#000000' : '#F2F2F7');
     }
+  }, [darkMode]);
+
+  useEffect(() => {
     try {
-      localStorage.setItem(THEME_STORAGE_KEY, darkMode ? 'dark' : 'light');
+      localStorage.setItem(THEME_STORAGE_KEY, themeMode);
     } catch {
       // Ignore storage errors
     }
-  }, [darkMode]);
+  }, [themeMode]);
 
   useEffect(() => {
     try {
@@ -245,11 +265,18 @@ export default function App() {
       window.clearTimeout(dialingTimerRef.current);
     }
 
+    const nextPoster =
+      lastPosterThemeRef.current < 0
+        ? Math.floor(Math.random() * 8)
+        : (lastPosterThemeRef.current + 1 + Math.floor(Math.random() * 7)) % 8;
+    lastPosterThemeRef.current = nextPoster;
+
     setCallSession({
       displayName: resolvedName || trimmed,
       number: trimmed,
       status: 'dialing',
       connectedAt: null,
+      posterThemeIndex: nextPoster,
     });
 
     dialingTimerRef.current = window.setTimeout(() => {
@@ -692,8 +719,8 @@ export default function App() {
       <SettingsSheet
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
-        darkMode={darkMode}
-        onToggleDarkMode={() => setDarkMode((v) => !v)}
+        themeMode={themeMode}
+        onChangeThemeMode={setThemeMode}
         callBehavior={callBehavior}
         onChangeCallBehavior={setCallBehavior}
         contacts={contacts}
@@ -712,6 +739,7 @@ export default function App() {
       {callSession && (
         <InCallOverlay
           session={callSession}
+          contacts={contacts}
           onAccept={() =>
             setCallSession((curr) =>
               curr ? { ...curr, status: 'active', connectedAt: Date.now() } : null

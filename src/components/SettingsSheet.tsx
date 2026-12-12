@@ -23,12 +23,13 @@ import {
 import type { Contact } from '../voiceCommand';
 
 export type CallBehavior = 'real_tel' | 'in_app_screen';
+export type ThemeMode = 'system' | 'light' | 'dark';
 
 interface SettingsSheetProps {
   open: boolean;
   onClose: () => void;
-  darkMode: boolean;
-  onToggleDarkMode: () => void;
+  themeMode: ThemeMode;
+  onChangeThemeMode: (mode: ThemeMode) => void;
   callBehavior: CallBehavior;
   onChangeCallBehavior: (mode: CallBehavior) => void;
   contacts: Contact[];
@@ -40,8 +41,8 @@ interface SettingsSheetProps {
 export function SettingsSheet({
   open,
   onClose,
-  darkMode,
-  onToggleDarkMode,
+  themeMode,
+  onChangeThemeMode,
   callBehavior,
   onChangeCallBehavior,
   contacts,
@@ -194,22 +195,50 @@ export function SettingsSheet({
             </p>
           </div>
 
-          {/* Appearance */}
+          {/* Appearance (Day-Night follows mobile default by default) */}
           <div>
-            <p className="mb-2 px-1 text-xs font-semibold text-[#8E8E93]">Appearance</p>
-            <div className="overflow-hidden rounded-2xl bg-white dark:bg-[#2C2C2E]">
+            <p className="mb-2 px-1 text-xs font-semibold text-[#8E8E93]">Day-Night Mode</p>
+            <div className="grid grid-cols-3 gap-1.5 rounded-2xl bg-white p-1.5 dark:bg-[#2C2C2E]">
               <button
                 type="button"
-                onClick={onToggleDarkMode}
-                className="flex w-full items-center justify-between px-4 py-3.5 text-sm font-medium hover:bg-black/5 dark:hover:bg-white/5"
+                onClick={() => onChangeThemeMode('system')}
+                className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-semibold transition-colors ${
+                  themeMode === 'system'
+                    ? 'bg-[#0A84FF] text-white'
+                    : 'text-[#636366] hover:text-black dark:text-[#AEAEB2] dark:hover:text-white'
+                }`}
               >
-                <span className="flex items-center gap-3">
-                  {darkMode ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-[#0A84FF]" />}
-                  {darkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-                </span>
-                <span className="text-xs text-[#8E8E93]">{darkMode ? 'Dark' : 'Light'}</span>
+                <Smartphone className="h-3.5 w-3.5" />
+                Auto
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeThemeMode('light')}
+                className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-semibold transition-colors ${
+                  themeMode === 'light'
+                    ? 'bg-[#0A84FF] text-white'
+                    : 'text-[#636366] hover:text-black dark:text-[#AEAEB2] dark:hover:text-white'
+                }`}
+              >
+                <Sun className="h-3.5 w-3.5" />
+                Day
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeThemeMode('dark')}
+                className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-semibold transition-colors ${
+                  themeMode === 'dark'
+                    ? 'bg-[#0A84FF] text-white'
+                    : 'text-[#636366] hover:text-black dark:text-[#AEAEB2] dark:hover:text-white'
+                }`}
+              >
+                <Moon className="h-3.5 w-3.5" />
+                Night
               </button>
             </div>
+            <p className="mt-1.5 px-1 text-[11px] text-[#8E8E93]">
+              Auto mode me app mobile ke default Day/Night setting ke hisab se apne aap badlega.
+            </p>
           </div>
 
           {/* Real Contacts Sync / Import / Export */}

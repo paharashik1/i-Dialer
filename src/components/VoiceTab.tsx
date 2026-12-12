@@ -66,19 +66,53 @@ export function VoiceTab({ contacts, useRealTelLinks, onCall }: VoiceTabProps) {
   const [typedInput, setTypedInput] = useState('');
 
   const recRef = useRef<SpeechRecognitionLike | null>(null);
-  const submittedRef = useRef(false);
-  const stageRef = useRef<VoiceStage>('idle');
+  const sessionIdRef = useRef(0);
+  const timersRef = useRef<number[]>([]);
+  const ttsUnlockedRef = useRef(false);
+  const confirmRetryRef = useRef(0);
   const pendingRef = useRef<VoiceResult | null>(null);
 
-  stageRef.current = stage;
   pendingRef.current = pendingResult;
 
+  const clearTimers = () => {
+    timersRef.current.forEach((id) => window.clearTimeout(id));
+    timersRef.current = [];
+  };
+
+  const schedule = (fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      timersRef.current = timersRef.current.filter((t) => t !== id);
+      fn();
+    }, ms);
+    timersRef.current.push(id);
+    return id;
+  };
+
+  // Unlock browser speechSynthesis inside a direct user tap so async TTS after speech recognition is never blocked
+  const unlockSpeechSynthesis = () => {
+    if (ttsUnlockedRef.current) return;
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    try {
+      window.speechSynthesis.resume();
+      const primer = new SpeechSynthesisUtterance(' ');
+      primer.volume = 0;
+      primer.rate = 2;
+      window.speechSynthesis.speak(primer);
+      ttsUnlockedRef.current = true;
+    } catch {
+      // Ignore browser quirks
+    }
+  };
+
   const stopAll = () => {
+    sessionIdRef.current += 1;
+    clearTimers();
     try {
       recRef.current?.stop();
     } catch {
       // Ignore
     }
+    recRef.current = null;
     try {
       window.speechSynthesis?.cancel();
     } catch {
@@ -90,49 +124,72 @@ export function VoiceTab({ contacts, useRealTelLinks, onCall }: VoiceTabProps) {
     return () => {
       stopAll();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const speakThen = (message: string, onDone: () => void) => {
+  const speakThen = (message: string, expectedSession: number, onDone: () => void) => {
     setPromptText(message);
+    setStage('speaking_prompt');
+
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      onDone();
+      schedule(() => {
+        if (sessionIdRef.current === expectedSession) onDone();
+      }, 900);
       return;
     }
 
     try {
       window.speechSynthesis.cancel();
+      window.speechSynthesis.resume();
+
       const utter = new SpeechSynthesisUtterance(message);
       utter.lang = 'en-IN';
       utter.rate = 0.98;
+      utter.volume = 1;
+
       let finished = false;
       const finish = () => {
         if (finished) return;
         finished = true;
-        onDone();
+        if (sessionIdRef.current !== expectedSession) return;
+        // Brief pause after TTS finishes before reopening mic so speaker audio does not echo into mic
+        schedule(() => {
+          if (sessionIdRef.current === expectedSession) onDone();
+        }, 260);
       };
-      utter.onend = finish;
-      utter.onerror = finish;
-      // Safety fallback timer in case browser suppresses speechSynthesis events
-      const fallbackMs = Math.min(9000, Math.max(2200, message.length * 85));
-      const timer = window.setTimeout(finish, fallbackMs);
+
+      const fallbackMs = Math.min(9500, Math.max(2600, message.length * 90 + 1000));
+      const fallbackId = schedule(finish, fallbackMs);
+
       utter.onend = () => {
-        window.clearTimeout(timer);
+        window.clearTimeout(fallbackId);
         finish();
       };
       utter.onerror = () => {
-        window.clearTimeout(timer);
+        window.clearTimeout(fallbackId);
         finish();
       };
+
       window.speechSynthesis.speak(utter);
     } catch {
-      onDone();
+      schedule(() => {
+        if (sessionIdRef.current === expectedSession) onDone();
+      }, 700);
     }
   };
 
   const startListening = (mode: 'command' | 'confirm') => {
+    const mySession = ++sessionIdRef.current;
+    clearTimers();
+    try {
+      recRef.current?.stop();
+    } catch {
+      // Ignore
+    }
+    recRef.current = null;
+
     setStatusNote(null);
     setInterimEnglish('');
-    submittedRef.current = false;
 
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
@@ -141,8 +198,10 @@ export function VoiceTab({ contacts, useRealTelLinks, onCall }: VoiceTabProps) {
       return;
     }
 
+    let handled = false;
+    let lastTranscript = '';
+
     try {
-      recRef.current?.stop();
       const rec = new Ctor();
       rec.lang = 'hi-IN';
       rec.maxAlternatives = 5;
@@ -150,6 +209,7 @@ export function VoiceTab({ contacts, useRealTelLinks, onCall }: VoiceTabProps) {
       rec.continuous = false;
 
       rec.onresult = (event) => {
+        if (mySession !== sessionIdRef.current) return;
         const latest = event.results[event.results.length - 1];
         if (!latest) return;
         const alts: string[] = [];
@@ -158,46 +218,56 @@ export function VoiceTab({ contacts, useRealTelLinks, onCall }: VoiceTabProps) {
           if (t) alts.push(t);
         }
         if (alts[0]) {
+          lastTranscript = alts[0];
           setInterimEnglish(toEnglishScript(alts[0]));
         }
-        if (latest.isFinal && alts.length > 0 && !submittedRef.current) {
-          submittedRef.current = true;
-          if (mode === 'command') {
-            handleInitialAlternatives(alts);
-          } else {
-            handleConfirmAlternatives(alts);
+        if (latest.isFinal && alts.length > 0 && !handled) {
+          handled = true;
+          try {
+            rec.stop();
+          } catch {
+            // Ignore
           }
+          // Let browser release mic audio focus cleanly before speaking confirmation
+          schedule(() => {
+            if (mySession !== sessionIdRef.current) return;
+            if (mode === 'command') {
+              handleInitialAlternatives(alts, mySession);
+            } else {
+              handleConfirmAlternatives(alts, mySession);
+            }
+          }, 260);
         }
       };
 
       rec.onerror = (ev) => {
+        if (mySession !== sessionIdRef.current || handled) return;
         setStage('idle');
         if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
           setStatusNote('Microphone permission allow karo, ya neeche type karo.');
         } else if (ev.error === 'no-speech') {
           setStatusNote('Kuch sunai nahi diya — Mic par tap karke dobara bolo.');
         } else {
-          setStatusNote('Voice sunne me dikkat aayi — dobara tap karo.');
+          setStatusNote('Voice sunne me dikkat aayi — Mic par dobara tap karo.');
         }
       };
 
       rec.onend = () => {
-        setInterimEnglish((curr) => {
-          const cleaned = curr.trim();
-          if (cleaned && !submittedRef.current) {
-            submittedRef.current = true;
-            window.setTimeout(() => {
-              if (mode === 'command') {
-                handleInitialAlternatives([cleaned]);
-              } else {
-                handleConfirmAlternatives([cleaned]);
-              }
-            }, 0);
-          } else if (!submittedRef.current) {
-            setStage('idle');
-          }
-          return curr;
-        });
+        if (mySession !== sessionIdRef.current || handled) return;
+        const cleaned = lastTranscript.trim();
+        if (cleaned) {
+          handled = true;
+          schedule(() => {
+            if (mySession !== sessionIdRef.current) return;
+            if (mode === 'command') {
+              handleInitialAlternatives([cleaned], mySession);
+            } else {
+              handleConfirmAlternatives([cleaned], mySession);
+            }
+          }, 220);
+        } else {
+          setStage('idle');
+        }
       };
 
       recRef.current = rec;
@@ -205,31 +275,32 @@ export function VoiceTab({ contacts, useRealTelLinks, onCall }: VoiceTabProps) {
       rec.start();
     } catch {
       setStage('idle');
-      setStatusNote('Mic start nahi ho paaya — neeche likh kar bhejo.');
+      setStatusNote('Mic start nahi ho paaya — Mic tap karo ya neeche likho.');
     }
   };
 
-  const handleInitialAlternatives = (alts: string[]) => {
+  const handleInitialAlternatives = (alts: string[], expectedSession: number) => {
     const englishHeard = toEnglishScript(alts[0] ?? '');
     setHeardEnglish(englishHeard);
+    setInterimEnglish('');
     setReplyEnglish('');
     setStatusNote(null);
+    confirmRetryRef.current = 0;
 
     const parsed = parseVoiceCommand(alts, contacts);
     setPendingResult(parsed);
+    pendingRef.current = parsed;
 
     if (parsed.kind === 'no_match') {
-      setStage('speaking_prompt');
-      speakThen('No matching contact found. Please try again.', () => {
+      speakThen('No matching contact found. Please try again.', expectedSession, () => {
         setStage('idle');
       });
       return;
     }
 
     if (parsed.kind === 'number') {
-      const spokenPrompt = `Call ${parsed.number}? Say yes or no.`;
-      setStage('speaking_prompt');
-      speakThen(spokenPrompt, () => {
+      const spokenPrompt = `Do you want to call ${parsed.number}? Say yes or no.`;
+      speakThen(spokenPrompt, expectedSession, () => {
         startListening('confirm');
       });
       return;
@@ -238,8 +309,7 @@ export function VoiceTab({ contacts, useRealTelLinks, onCall }: VoiceTabProps) {
     if (parsed.contacts.length === 1) {
       const targetName = toEnglishScript(parsed.contacts[0].name);
       const spokenPrompt = `Do you want to call ${targetName}? Say yes or no.`;
-      setStage('speaking_prompt');
-      speakThen(spokenPrompt, () => {
+      speakThen(spokenPrompt, expectedSession, () => {
         startListening('confirm');
       });
       return;
@@ -249,26 +319,26 @@ export function VoiceTab({ contacts, useRealTelLinks, onCall }: VoiceTabProps) {
       .map((c, idx) => `Number ${idx + 1}, ${toEnglishScript(c.name)}`)
       .join('. ');
     const spokenPrompt = `Who do you want to call? ${choicesSpeech}. Say the number or name.`;
-    setStage('speaking_prompt');
-    speakThen(spokenPrompt, () => {
+    speakThen(spokenPrompt, expectedSession, () => {
       startListening('confirm');
     });
   };
 
-  const handleConfirmAlternatives = (alts: string[]) => {
+  const handleConfirmAlternatives = (alts: string[], expectedSession: number) => {
     const currentPending = pendingRef.current;
-    if (!currentPending) {
+    if (!currentPending || currentPending.kind === 'no_match') {
       setStage('idle');
       return;
     }
 
+    setInterimEnglish('');
     const outcome = parseVoiceConfirmation(alts, currentPending);
     setReplyEnglish(outcome.heardEnglish);
 
     if (outcome.kind === 'cancel') {
       setPendingResult(null);
-      setStage('speaking_prompt');
-      speakThen('Call cancelled.', () => {
+      pendingRef.current = null;
+      speakThen('Call cancelled.', expectedSession, () => {
         setStage('idle');
       });
       return;
@@ -276,25 +346,42 @@ export function VoiceTab({ contacts, useRealTelLinks, onCall }: VoiceTabProps) {
 
     if (outcome.kind === 'call') {
       const label = outcome.name ? toEnglishScript(outcome.name) : outcome.number;
-      setStage('speaking_prompt');
       setPendingResult(null);
-      speakThen(`Calling ${label}.`, () => {
+      pendingRef.current = null;
+      speakThen(`Calling ${label}.`, expectedSession, () => {
         setStage('idle');
         onCall(outcome.number, outcome.name, true);
       });
       return;
     }
 
+    if (confirmRetryRef.current < 1) {
+      confirmRetryRef.current += 1;
+      setStatusNote(
+        `Reply clear nahi tha ("${outcome.heardEnglish || 'nothing'}"). Dobara sun raha hoon…`
+      );
+      speakThen(
+        'I did not catch that. Please say yes, no, or the number.',
+        expectedSession,
+        () => {
+          startListening('confirm');
+        }
+      );
+      return;
+    }
+
     setStage('idle');
     setStatusNote(
-      `Reply clear nahi tha ("${outcome.heardEnglish || 'nothing heard'}"). Dobara bolo ya neeche contact tap karo.`
+      `Reply clear nahi tha ("${outcome.heardEnglish || 'nothing heard'}"). Mic tap karke bolo ya neeche contact tap karo.`
     );
   };
 
   const handleReset = () => {
     stopAll();
+    confirmRetryRef.current = 0;
     setStage('idle');
     setPendingResult(null);
+    pendingRef.current = null;
     setHeardEnglish('');
     setInterimEnglish('');
     setReplyEnglish('');
@@ -306,12 +393,14 @@ export function VoiceTab({ contacts, useRealTelLinks, onCall }: VoiceTabProps) {
     e.preventDefault();
     const cleaned = typedInput.trim();
     if (!cleaned) return;
+    unlockSpeechSynthesis();
     setTypedInput('');
     stopAll();
-    if (pendingResult && pendingResult.kind !== 'no_match') {
-      handleConfirmAlternatives([cleaned]);
+    const mySession = ++sessionIdRef.current;
+    if (pendingRef.current && pendingRef.current.kind !== 'no_match') {
+      handleConfirmAlternatives([cleaned], mySession);
     } else {
-      handleInitialAlternatives([cleaned]);
+      handleInitialAlternatives([cleaned], mySession);
     }
   };
 
@@ -341,6 +430,7 @@ export function VoiceTab({ contacts, useRealTelLinks, onCall }: VoiceTabProps) {
           <button
             type="button"
             onClick={() => {
+              unlockSpeechSynthesis();
               if (isListening || stage === 'speaking_prompt') {
                 stopAll();
                 setStage('idle');
@@ -384,7 +474,10 @@ export function VoiceTab({ contacts, useRealTelLinks, onCall }: VoiceTabProps) {
 
           {heardEnglish && !isListening && (
             <p className="mt-2 text-xs text-[#8E8E93]">
-              Heard (English): <span className="font-medium text-black dark:text-white">&ldquo;{heardEnglish}&rdquo;</span>
+              Heard (English):{' '}
+              <span className="font-medium text-black dark:text-white">
+                &ldquo;{heardEnglish}&rdquo;
+              </span>
             </p>
           )}
 
@@ -396,7 +489,10 @@ export function VoiceTab({ contacts, useRealTelLinks, onCall }: VoiceTabProps) {
 
           {replyEnglish && (
             <p className="mt-1.5 text-xs text-[#8E8E93]">
-              Your reply: <span className="font-medium text-black dark:text-white">&ldquo;{replyEnglish}&rdquo;</span>
+              Your reply:{' '}
+              <span className="font-medium text-black dark:text-white">
+                &ldquo;{replyEnglish}&rdquo;
+              </span>
             </p>
           )}
 

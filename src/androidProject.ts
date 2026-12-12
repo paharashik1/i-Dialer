@@ -135,7 +135,7 @@ dependencies {
         android:icon="@android:drawable/sym_action_call"
         android:label="iDialer"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:theme="@android:style/Theme.DeviceDefault.DayNight.NoActionBar">
 
         <activity
             android:name=".MainActivity"
@@ -193,6 +193,8 @@ dependencies {
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Bundle
 import android.provider.CallLog
@@ -399,6 +401,44 @@ fun placeCall(context: Context, rawNumber: String) {
         Toast.makeText(context, "Call permission nahi mili", Toast.LENGTH_SHORT).show()
     } catch (_: Exception) {
         Toast.makeText(context, "Call nahi lag paaya", Toast.LENGTH_SHORT).show()
+    }
+}
+
+object DtmfPlayer {
+    private var generator: ToneGenerator? = null
+
+    private fun getOrCreate(): ToneGenerator? {
+        if (generator == null) {
+            generator = try {
+                ToneGenerator(AudioManager.STREAM_DTMF, 82)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return generator
+    }
+
+    fun playDigit(digit: String) {
+        val tone = when (digit) {
+            "0", "+" -> ToneGenerator.TONE_DTMF_0
+            "1" -> ToneGenerator.TONE_DTMF_1
+            "2" -> ToneGenerator.TONE_DTMF_2
+            "3" -> ToneGenerator.TONE_DTMF_3
+            "4" -> ToneGenerator.TONE_DTMF_4
+            "5" -> ToneGenerator.TONE_DTMF_5
+            "6" -> ToneGenerator.TONE_DTMF_6
+            "7" -> ToneGenerator.TONE_DTMF_7
+            "8" -> ToneGenerator.TONE_DTMF_8
+            "9" -> ToneGenerator.TONE_DTMF_9
+            "*" -> ToneGenerator.TONE_DTMF_S
+            "#" -> ToneGenerator.TONE_DTMF_P
+            else -> return
+        }
+        try {
+            getOrCreate()?.startTone(tone, 140)
+        } catch (_: Exception) {
+            generator = null
+        }
     }
 }
 `,
@@ -779,69 +819,137 @@ fun parseVoiceConfirmation(alternatives: List<String>, pending: VoiceResult): Vo
 
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.telecom.Call
 import android.telecom.CallAudioState
 import android.telecom.InCallService
 import android.telecom.VideoProfile
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlin.random.Random
 
 object CallHolder {
-    var currentCall by mutableStateOf<Call?>(null)
+    var calls by mutableStateOf<List<Call>>(emptyList())
         private set
-    var callState by mutableIntStateOf(Call.STATE_DISCONNECTED)
+    var stateTick by mutableIntStateOf(0)
         private set
     var isMuted by mutableStateOf(false)
         private set
     var isSpeakerOn by mutableStateOf(false)
         private set
-    var connectTimeMillis by mutableLongStateOf(0L)
+    var callPosterThemeIndex by mutableIntStateOf(0)
         private set
 
     private var serviceRef: CallService? = null
+    private val connectTimes = mutableMapOf<Call, Long>()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val callCallback = object : Call.Callback() {
         override fun onStateChanged(call: Call, state: Int) {
-            if (call == currentCall) {
-                callState = state
-                if (state == Call.STATE_ACTIVE && connectTimeMillis == 0L) {
-                    val detailsConnect = call.details?.connectTimeMillis ?: 0L
-                    connectTimeMillis = if (detailsConnect > 0L) detailsConnect else System.currentTimeMillis()
-                }
+            if (state == Call.STATE_ACTIVE && !connectTimes.containsKey(call)) {
+                val t = call.details?.connectTimeMillis ?: 0L
+                connectTimes[call] = if (t > 0L) t else System.currentTimeMillis()
             }
+            stateTick++
+        }
+
+        override fun onDetailsChanged(call: Call, details: Call.Details) {
+            stateTick++
+        }
+
+        override fun onParentChanged(call: Call, parent: Call?) {
+            stateTick++
+        }
+
+        override fun onChildrenChanged(call: Call, children: List<Call>) {
+            stateTick++
+        }
+
+        override fun onConferenceableCallsChanged(call: Call, conferenceableCalls: List<Call>) {
+            stateTick++
         }
     }
+
+    val topLevelCalls: List<Call>
+        get() = calls.filter { it.parent == null }
+
+    val ringingCall: Call?
+        get() = topLevelCalls.firstOrNull { readCallState(it) == Call.STATE_RINGING }
+
+    val primaryCall: Call?
+        get() {
+            val top = topLevelCalls
+            return top.firstOrNull {
+                val st = readCallState(it)
+                st == Call.STATE_ACTIVE || st == Call.STATE_DIALING || st == Call.STATE_CONNECTING || st == Call.STATE_SELECT_PHONE_ACCOUNT
+            }
+                ?: top.firstOrNull { readCallState(it) == Call.STATE_RINGING }
+                ?: top.firstOrNull { readCallState(it) == Call.STATE_HOLDING }
+                ?: top.firstOrNull()
+        }
+
+    val secondaryCall: Call?
+        get() {
+            val primary = primaryCall ?: return null
+            return topLevelCalls.firstOrNull { it != primary && readCallState(it) != Call.STATE_RINGING }
+        }
 
     fun attachService(service: CallService) { serviceRef = service }
     fun detachService(service: CallService) { if (serviceRef == service) serviceRef = null }
 
-    fun setCall(call: Call, service: CallService) {
-        currentCall?.let { oldCall ->
-            try { oldCall.unregisterCallback(callCallback) } catch (_: Exception) {}
-        }
+    fun addCall(call: Call, service: CallService) {
         serviceRef = service
-        currentCall = call
+        val wasEmpty = calls.isEmpty()
+        if (call !in calls) {
+            call.registerCallback(callCallback)
+            calls = calls + call
+        }
+        if (wasEmpty) {
+            // Har call par naya iPhone-style Contact Poster theme (back-to-back repeat nahi)
+            callPosterThemeIndex = (callPosterThemeIndex + 1 + Random.nextInt(7)) % 8
+        }
         val state = readCallState(call)
-        callState = state
-        connectTimeMillis = if (state == Call.STATE_ACTIVE) {
+        if (state == Call.STATE_ACTIVE && !connectTimes.containsKey(call)) {
             val t = call.details?.connectTimeMillis ?: 0L
-            if (t > 0L) t else System.currentTimeMillis()
-        } else 0L
-        call.registerCallback(callCallback)
+            connectTimes[call] = if (t > 0L) t else System.currentTimeMillis()
+        }
+        stateTick++
     }
 
-    fun clearCall(call: Call) {
+    fun removeCall(call: Call) {
         try { call.unregisterCallback(callCallback) } catch (_: Exception) {}
-        if (currentCall == call) {
-            currentCall = null
-            callState = Call.STATE_DISCONNECTED
+        connectTimes.remove(call)
+        calls = calls.filter { it != call }
+        if (calls.isEmpty()) {
             isMuted = false
             isSpeakerOn = false
-            connectTimeMillis = 0L
         }
+        stateTick++
+    }
+
+    fun connectTimeFor(call: Call?): Long {
+        if (call == null) return 0L
+        return connectTimes[call] ?: call.details?.connectTimeMillis ?: 0L
+    }
+
+    fun isConference(call: Call?): Boolean {
+        if (call == null) return false
+        return try {
+            call.details?.hasProperty(Call.Details.PROPERTY_CONFERENCE) == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun canMergeCalls(): Boolean {
+        val primary = primaryCall ?: return false
+        val details = primary.details
+        if (details != null && details.can(Call.Details.CAPABILITY_MERGE_CONFERENCE)) return true
+        if (primary.conferenceableCalls.isNotEmpty()) return true
+        return secondaryCall != null
     }
 
     fun updateAudioState(audioState: CallAudioState?) {
@@ -862,12 +970,63 @@ object CallHolder {
         try { serviceRef?.setAudioRoute(route); isSpeakerOn = next } catch (_: Exception) {}
     }
 
-    fun answerCall() { try { currentCall?.answer(VideoProfile.STATE_AUDIO_ONLY) } catch (_: Exception) {} }
-    fun rejectCall() { try { currentCall?.reject(false, null) } catch (_: Exception) {} }
-    fun disconnectCall() { try { currentCall?.disconnect() } catch (_: Exception) {} }
+    fun toggleHoldPrimary() {
+        val call = primaryCall ?: return
+        try {
+            if (readCallState(call) == Call.STATE_HOLDING) call.unhold() else call.hold()
+        } catch (_: Exception) {}
+    }
+
+    fun swapCalls() {
+        val primary = primaryCall ?: return
+        val secondary = secondaryCall ?: return
+        try {
+            if (readCallState(secondary) == Call.STATE_HOLDING) {
+                secondary.unhold()
+            } else {
+                primary.hold()
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun mergeConference() {
+        val primary = primaryCall ?: return
+        try {
+            if (primary.details?.can(Call.Details.CAPABILITY_MERGE_CONFERENCE) == true) {
+                primary.mergeConference()
+                return
+            }
+            val other = primary.conferenceableCalls.firstOrNull() ?: secondaryCall
+            if (other != null) {
+                primary.conference(other)
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun playDtmf(digit: Char) {
+        val call = primaryCall ?: return
+        try {
+            call.playDtmfTone(digit)
+            mainHandler.postDelayed({
+                try { call.stopDtmfTone() } catch (_: Exception) {}
+            }, 180L)
+        } catch (_: Exception) {}
+    }
+
+    fun answerCall(target: Call? = ringingCall ?: primaryCall) {
+        try { target?.answer(VideoProfile.STATE_AUDIO_ONLY) } catch (_: Exception) {}
+    }
+
+    fun rejectCall(target: Call? = ringingCall ?: primaryCall) {
+        try { target?.reject(false, null) } catch (_: Exception) {}
+    }
+
+    fun disconnectCall(target: Call? = primaryCall) {
+        try { target?.disconnect() } catch (_: Exception) {}
+    }
 
     @Suppress("DEPRECATION")
-    private fun readCallState(call: Call): Int =
+    fun readCallState(call: Call): Int =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) call.details.state else call.state
 }
 
@@ -877,7 +1036,7 @@ class CallService : InCallService() {
 
     override fun onCallAdded(call: Call) {
         super.onCallAdded(call)
-        CallHolder.setCall(call, this)
+        CallHolder.addCall(call, this)
         val intent = Intent(this, InCallActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
@@ -886,7 +1045,7 @@ class CallService : InCallService() {
 
     override fun onCallRemoved(call: Call) {
         super.onCallRemoved(call)
-        CallHolder.clearCall(call)
+        CallHolder.removeCall(call)
     }
 
     @Suppress("DEPRECATION")
@@ -901,6 +1060,7 @@ class CallService : InCallService() {
     path: 'app/src/main/java/com/pahar/iosdialer/InCallActivity.kt',
     content: `package com.pahar.iosdialer
 
+import android.app.Activity
 import android.os.Bundle
 import android.telecom.Call
 import androidx.activity.ComponentActivity
@@ -909,13 +1069,18 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Call
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
+import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -928,17 +1093,49 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+
+private data class CallPosterTheme(
+    val top: Color,
+    val mid: Color,
+    val bottom: Color,
+    val glow: Color
+)
+
+private val CALL_POSTER_THEMES = listOf(
+    CallPosterTheme(Color(0xFF2C2C2E), Color(0xFF1C1C1E), Color(0xFF000000), Color(0xFF8E8E93)),
+    CallPosterTheme(Color(0xFF1B4965), Color(0xFF0F2A43), Color(0xFF06121F), Color(0xFF5FA8D3)),
+    CallPosterTheme(Color(0xFF2D2A5E), Color(0xFF1A183B), Color(0xFF090817), Color(0xFF7D76FF)),
+    CallPosterTheme(Color(0xFF1D4D3E), Color(0xFF113026), Color(0xFF061410), Color(0xFF34C759)),
+    CallPosterTheme(Color(0xFF5C2A4D), Color(0xFF33152B), Color(0xFF12060F), Color(0xFFBF5AF2)),
+    CallPosterTheme(Color(0xFF6E3524), Color(0xFF3D1C12), Color(0xFF140906), Color(0xFFFF9F0A)),
+    CallPosterTheme(Color(0xFF5E2438), Color(0xFF35121F), Color(0xFF12050A), Color(0xFFFF375F)),
+    CallPosterTheme(Color(0xFF1E4D56), Color(0xFF102B31), Color(0xFF051114), Color(0xFF5AC8FA))
+)
+
+private fun callerInitials(name: String): String {
+    val parts = name.trim().split(" ").filter { part -> part.any { it.isLetter() } }
+    return when {
+        parts.isEmpty() -> "#"
+        parts.size == 1 -> parts[0].first().uppercaseChar().toString()
+        else -> "\${parts[0].first().uppercaseChar()}\${parts[1].first().uppercaseChar()}"
+    }
+}
 
 class InCallActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -952,15 +1149,34 @@ class InCallActivity : ComponentActivity() {
 @Composable
 private fun InCallScreen(onFinish: () -> Unit) {
     val context = LocalContext.current
-    val call = CallHolder.currentCall
-    val callState = CallHolder.callState
+    val tick = CallHolder.stateTick
+    val allCalls = CallHolder.calls
     val isMuted = CallHolder.isMuted
     val isSpeakerOn = CallHolder.isSpeakerOn
-    val connectTimeMillis = CallHolder.connectTimeMillis
 
-    LaunchedEffect(call) { if (call == null) onFinish() }
+    LaunchedEffect(allCalls.size, tick) {
+        if (CallHolder.calls.isEmpty()) onFinish()
+    }
 
-    val rawNumber = call?.details?.handle?.schemeSpecificPart.orEmpty()
+    val primaryCall = remember(allCalls, tick) { CallHolder.primaryCall }
+    val secondaryCall = remember(allCalls, tick) { CallHolder.secondaryCall }
+    val ringingCall = remember(allCalls, tick) { CallHolder.ringingCall }
+    val primaryState = remember(primaryCall, tick) {
+        if (primaryCall != null) CallHolder.readCallState(primaryCall) else Call.STATE_DISCONNECTED
+    }
+    val secondaryState = remember(secondaryCall, tick) {
+        if (secondaryCall != null) CallHolder.readCallState(secondaryCall) else Call.STATE_DISCONNECTED
+    }
+    val isConference = remember(primaryCall, tick) { CallHolder.isConference(primaryCall) }
+    val canMerge = remember(allCalls, tick) { CallHolder.canMergeCalls() }
+    val connectTimeMillis = remember(primaryCall, tick) { CallHolder.connectTimeFor(primaryCall) }
+
+    var showDtmfKeypad by remember { mutableStateOf(false) }
+    var dtmfTyped by remember { mutableStateOf("") }
+    var showAddCallOverlay by remember { mutableStateOf(false) }
+    var addCallTab by remember { mutableIntStateOf(0) } // 0 = Contacts, 1 = Keypad
+
+    val rawNumber = primaryCall?.details?.handle?.schemeSpecificPart.orEmpty()
     var displayName by remember(rawNumber) { mutableStateOf(rawNumber.ifBlank { "Unknown" }) }
     LaunchedEffect(rawNumber) {
         if (rawNumber.isNotBlank()) {
@@ -968,9 +1184,39 @@ private fun InCallScreen(onFinish: () -> Unit) {
         }
     }
 
-    var elapsedSeconds by remember(connectTimeMillis, callState) { mutableLongStateOf(0L) }
-    LaunchedEffect(callState, connectTimeMillis) {
-        if (callState == Call.STATE_ACTIVE) {
+    val secondaryNumber = secondaryCall?.details?.handle?.schemeSpecificPart.orEmpty()
+    var secondaryName by remember(secondaryNumber) { mutableStateOf(secondaryNumber.ifBlank { "On Hold" }) }
+    LaunchedEffect(secondaryNumber) {
+        if (secondaryNumber.isNotBlank()) {
+            secondaryName = withContext(Dispatchers.IO) { lookupContactName(context, secondaryNumber) }
+        }
+    }
+
+    val ringingNumber = ringingCall?.details?.handle?.schemeSpecificPart.orEmpty()
+    var ringingName by remember(ringingNumber) { mutableStateOf(ringingNumber.ifBlank { "Incoming Call" }) }
+    LaunchedEffect(ringingNumber) {
+        if (ringingNumber.isNotBlank()) {
+            ringingName = withContext(Dispatchers.IO) { lookupContactName(context, ringingNumber) }
+        }
+    }
+
+    var conferenceNames by remember { mutableStateOf("") }
+    LaunchedEffect(primaryCall, isConference, tick) {
+        if (isConference && primaryCall != null) {
+            val childNumbers = primaryCall.children.mapNotNull { it.details?.handle?.schemeSpecificPart }.filter { it.isNotBlank() }
+            if (childNumbers.isNotEmpty()) {
+                conferenceNames = withContext(Dispatchers.IO) {
+                    childNumbers.map { lookupContactName(context, it) }.joinToString(", ")
+                }
+            }
+        } else {
+            conferenceNames = ""
+        }
+    }
+
+    var elapsedSeconds by remember(connectTimeMillis, primaryState) { mutableLongStateOf(0L) }
+    LaunchedEffect(primaryState, connectTimeMillis) {
+        if (primaryState == Call.STATE_ACTIVE) {
             val start = if (connectTimeMillis > 0L) connectTimeMillis else System.currentTimeMillis()
             while (true) {
                 elapsedSeconds = ((System.currentTimeMillis() - start) / 1000L).coerceAtLeast(0L)
@@ -979,7 +1225,7 @@ private fun InCallScreen(onFinish: () -> Unit) {
         } else elapsedSeconds = 0L
     }
 
-    val statusText = when (callState) {
+    val statusText = when (primaryState) {
         Call.STATE_RINGING -> "mobile"
         Call.STATE_ACTIVE -> String.format("%d:%02d", elapsedSeconds / 60L, elapsedSeconds % 60L)
         Call.STATE_HOLDING -> "on hold"
@@ -987,8 +1233,21 @@ private fun InCallScreen(onFinish: () -> Unit) {
         else -> "calling\\u2026"
     }
 
+    val poster = CALL_POSTER_THEMES[CallHolder.callPosterThemeIndex % CALL_POSTER_THEMES.size]
+    val view = LocalView.current
+    SideEffect {
+        val window = (view.context as? Activity)?.window ?: return@SideEffect
+        @Suppress("DEPRECATION")
+        window.statusBarColor = poster.top.toArgb()
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = poster.bottom.toArgb()
+        val controller = WindowCompat.getInsetsController(window, view)
+        controller.isAppearanceLightStatusBars = false
+        controller.isAppearanceLightNavigationBars = false
+    }
+
     val backgroundBrush = Brush.verticalGradient(
-        listOf(Color(0xFF3A3A3C), Color(0xFF1C1C1E), Color.Black)
+        listOf(poster.top, poster.mid, poster.bottom)
     )
 
     Box(
@@ -996,31 +1255,138 @@ private fun InCallScreen(onFinish: () -> Unit) {
             .fillMaxSize()
             .background(backgroundBrush)
             .systemBarsPadding()
-            .padding(horizontal = 28.dp, vertical = 32.dp)
     ) {
+        // Subtle iOS Contact Poster ambient top glow
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(poster.glow.copy(alpha = 0.32f), Color.Transparent),
+                    center = Offset(size.width * 0.5f, size.height * 0.19f),
+                    radius = size.width * 0.72f
+                ),
+                radius = size.width * 0.72f,
+                center = Offset(size.width * 0.5f, size.height * 0.19f)
+            )
+        }
+
         Column(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 24.dp, vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
+            // Top caller info + iOS Contact Poster monogram + held call banner
             Column(
-                modifier = Modifier.fillMaxWidth().padding(top = 40.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                val mainTitle = if (isConference) "Conference Call" else displayName
+                Box(
+                    modifier = Modifier
+                        .size(68.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (isConference) "C" else callerInitials(displayName),
+                        color = Color.White,
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Spacer(modifier = Modifier.height(14.dp))
                 Text(
-                    text = displayName,
+                    text = mainTitle,
                     color = Color.White,
-                    fontSize = 34.sp,
+                    fontSize = 32.sp,
                     fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.Center,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(text = statusText, color = Color(0xFFAEAEB2), fontSize = 18.sp)
+                Spacer(modifier = Modifier.height(6.dp))
+                val subtitle = if (isConference) {
+                    val count = (primaryCall?.children?.size ?: 2).coerceAtLeast(2)
+                    "\$count callers \\u00B7 \$statusText"
+                } else {
+                    statusText
+                }
+                Text(text = subtitle, color = Color(0xFFAEAEB2), fontSize = 18.sp)
+
+                if (conferenceNames.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = conferenceNames,
+                        color = Color.White.copy(alpha = 0.65f),
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (secondaryCall != null) {
+                    Spacer(modifier = Modifier.height(16.dp))
+                    val secStatus = when (secondaryState) {
+                        Call.STATE_HOLDING -> "On Hold"
+                        Call.STATE_ACTIVE -> "Active"
+                        else -> "Dialing\\u2026"
+                    }
+                    Surface(
+                        color = Color.White.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(secondaryName, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(secStatus, color = Color(0xFFAEAEB2), fontSize = 12.sp)
+                            }
+                            TextButton(onClick = { CallHolder.swapCalls() }) {
+                                Text("Swap", color = Color.White, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
             }
 
-            if (callState == Call.STATE_RINGING) {
+            // Call-Waiting Incoming Banner (when already on another call)
+            if (ringingCall != null && ringingCall != primaryCall) {
+                Surface(
+                    color = Color(0xFF2C2C2E),
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text("Incoming Call Waiting", color = Color(0xFFAEAEB2), fontSize = 12.sp)
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(ringingName, color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Button(
+                                onClick = { CallHolder.rejectCall(ringingCall) },
+                                colors = ButtonDefaults.buttonColors(containerColor = IosRed),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f).height(46.dp)
+                            ) { Text("Decline", color = Color.White, fontWeight = FontWeight.SemiBold) }
+                            Button(
+                                onClick = { CallHolder.answerCall(ringingCall) },
+                                colors = ButtonDefaults.buttonColors(containerColor = IosGreen),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f).height(46.dp)
+                            ) { Text("Hold & Accept", color = Color.White, fontWeight = FontWeight.SemiBold) }
+                        }
+                    }
+                }
+            } else if (primaryState == Call.STATE_RINGING) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(bottom = 36.dp, start = 20.dp, end = 20.dp),
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -1028,7 +1394,7 @@ private fun InCallScreen(onFinish: () -> Unit) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Box(
                             modifier = Modifier.size(80.dp).clip(CircleShape).background(IosRed)
-                                .clickable { CallHolder.rejectCall() },
+                                .clickable { CallHolder.rejectCall(primaryCall) },
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(Icons.Filled.Call, "Decline", tint = Color.White, modifier = Modifier.size(34.dp).rotate(135f))
@@ -1039,7 +1405,7 @@ private fun InCallScreen(onFinish: () -> Unit) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Box(
                             modifier = Modifier.size(80.dp).clip(CircleShape).background(IosGreen)
-                                .clickable { CallHolder.answerCall() },
+                                .clickable { CallHolder.answerCall(primaryCall) },
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(Icons.Filled.Call, "Accept", tint = Color.White, modifier = Modifier.size(34.dp))
@@ -1048,41 +1414,274 @@ private fun InCallScreen(onFinish: () -> Unit) {
                         Text("Accept", color = Color.White, fontSize = 15.sp)
                     }
                 }
+            } else if (showDtmfKeypad) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = dtmfTyped.ifEmpty { " " },
+                        color = Color.White,
+                        fontSize = 26.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(bottom = 14.dp)
+                    )
+                    val dtmfRows = listOf(
+                        listOf('1', '2', '3'),
+                        listOf('4', '5', '6'),
+                        listOf('7', '8', '9'),
+                        listOf('*', '0', '#')
+                    )
+                    for (row in dtmfRows) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(20.dp), modifier = Modifier.padding(vertical = 6.dp)) {
+                            for (digit in row) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(68.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.16f))
+                                        .clickable {
+                                            dtmfTyped += digit
+                                            CallHolder.playDtmf(digit)
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(digit.toString(), color = Color.White, fontSize = 28.sp)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(20.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Spacer(modifier = Modifier.width(56.dp))
+                        Box(
+                            modifier = Modifier.size(76.dp).clip(CircleShape).background(IosRed)
+                                .clickable { CallHolder.disconnectCall(primaryCall) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Filled.Call, "End Call", tint = Color.White, modifier = Modifier.size(32.dp).rotate(135f))
+                        }
+                        TextButton(onClick = { showDtmfKeypad = false }, modifier = Modifier.width(56.dp)) {
+                            Text("Hide", color = Color.White, fontSize = 15.sp)
+                        }
+                    }
+                }
             } else {
                 Column(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 24.dp),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                         InCallActionButton("mute", isMuted, true, { CallHolder.toggleMute() }) { t ->
                             MuteCanvasIcon(t, Modifier.size(30.dp))
                         }
-                        InCallActionButton("keypad", false, false, {}) { t ->
+                        InCallActionButton("keypad", false, true, { showDtmfKeypad = true }) { t ->
                             KeypadDotsIcon(t, Modifier.size(28.dp))
                         }
                         InCallActionButton("speaker", isSpeakerOn, true, { CallHolder.toggleSpeaker() }) { t ->
                             SpeakerCanvasIcon(t, Modifier.size(30.dp))
                         }
                     }
-                    Spacer(modifier = Modifier.height(24.dp))
+                    Spacer(modifier = Modifier.height(22.dp))
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                        InCallActionButton("add call", false, false, {}) { t ->
-                            Icon(Icons.Filled.Add, "add call", tint = t, modifier = Modifier.size(32.dp))
+                        if (canMerge) {
+                            InCallActionButton("merge calls", true, true, { CallHolder.mergeConference() }) { t ->
+                                MergeCanvasIcon(t, Modifier.size(30.dp))
+                            }
+                        } else {
+                            InCallActionButton("add call", false, true, {
+                                addCallTab = 1
+                                showAddCallOverlay = true
+                            }) { t ->
+                                Icon(Icons.Filled.Add, "add call", tint = t, modifier = Modifier.size(32.dp))
+                            }
                         }
-                        InCallActionButton("video", false, false, {}) { t ->
-                            VideoCanvasIcon(t, Modifier.size(30.dp))
+                        if (secondaryCall != null) {
+                            InCallActionButton("swap", false, true, { CallHolder.swapCalls() }) { t ->
+                                SwapCanvasIcon(t, Modifier.size(30.dp))
+                            }
+                        } else {
+                            InCallActionButton(
+                                label = "hold",
+                                active = primaryState == Call.STATE_HOLDING,
+                                enabled = true,
+                                onClick = { CallHolder.toggleHoldPrimary() }
+                            ) { t ->
+                                HoldCanvasIcon(t, Modifier.size(28.dp))
+                            }
                         }
-                        InCallActionButton("contacts", false, false, {}) { t ->
+                        InCallActionButton("contacts", false, true, {
+                            addCallTab = 0
+                            showAddCallOverlay = true
+                        }) { t ->
                             Icon(Icons.Filled.AccountCircle, "contacts", tint = t, modifier = Modifier.size(32.dp))
                         }
                     }
-                    Spacer(modifier = Modifier.height(48.dp))
+                    Spacer(modifier = Modifier.height(42.dp))
                     Box(
                         modifier = Modifier.size(80.dp).clip(CircleShape).background(IosRed)
-                            .clickable { CallHolder.disconnectCall() },
+                            .clickable { CallHolder.disconnectCall(primaryCall) },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(Icons.Filled.Call, "End Call", tint = Color.White, modifier = Modifier.size(34.dp).rotate(135f))
+                    }
+                }
+            }
+        }
+
+        if (showAddCallOverlay) {
+            InCallAddCallOverlay(
+                initialTab = addCallTab,
+                onDismiss = { showAddCallOverlay = false },
+                onDialSecondCall = { num ->
+                    showAddCallOverlay = false
+                    placeCall(context, num)
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun InCallAddCallOverlay(
+    initialTab: Int,
+    onDismiss: () -> Unit,
+    onDialSecondCall: (String) -> Unit
+) {
+    val context = LocalContext.current
+    var tab by remember(initialTab) { mutableIntStateOf(initialTab) }
+    var search by remember { mutableStateOf("") }
+    var number by remember { mutableStateOf("") }
+    var contacts by remember { mutableStateOf<List<Contact>>(emptyList()) }
+
+    LaunchedEffect(Unit) {
+        contacts = withContext(Dispatchers.IO) { loadContacts(context) }
+    }
+
+    val filtered = remember(contacts, search) {
+        val q = search.trim()
+        if (q.isEmpty()) contacts else contacts.filter {
+            it.name.contains(q, true) || it.number.contains(q, true)
+        }
+    }
+
+    Surface(
+        color = Color(0xFF1C1C1E),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Add Call (Conference)", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel", color = IosBlue, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { tab = 0 },
+                    colors = ButtonDefaults.buttonColors(containerColor = if (tab == 0) IosBlue else Color(0xFF2C2C2E)),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) { Text("Contacts", color = Color.White) }
+                Button(
+                    onClick = { tab = 1 },
+                    colors = ButtonDefaults.buttonColors(containerColor = if (tab == 1) IosBlue else Color(0xFF2C2C2E)),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) { Text("Keypad", color = Color.White) }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+
+            if (tab == 0) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color(0xFF2C2C2E)).padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Filled.Search, "Search", tint = IosSecondaryText, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (search.isEmpty()) Text("Search contact to add", color = IosSecondaryText, fontSize = 15.sp)
+                        BasicTextField(
+                            value = search,
+                            onValueChange = { search = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+                            cursorBrush = SolidColor(IosBlue),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (search.isNotEmpty()) {
+                        Icon(Icons.Filled.Clear, "Clear", tint = IosSecondaryText, modifier = Modifier.size(18.dp).clickable { search = "" })
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                LazyColumn(modifier = Modifier.weight(1f)) {
+                    itemsIndexed(filtered, key = { idx, c -> "\${c.id}_\${c.number}_\$idx" }) { idx, c ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable { onDialSecondCall(c.number) }.padding(vertical = 12.dp, horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(c.name, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(c.number, color = IosSecondaryText, fontSize = 13.sp)
+                            }
+                            Box(modifier = Modifier.size(36.dp).clip(CircleShape).background(IosGreen), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Filled.Call, "Add", tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                        if (idx < filtered.lastIndex) HorizontalDivider(color = Color(0xFF2C2C2E), thickness = 0.5.dp)
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Box(modifier = Modifier.fillMaxWidth().height(56.dp), contentAlignment = Alignment.Center) {
+                        Text(number.ifEmpty { "Enter 2nd number" }, color = if (number.isEmpty()) IosSecondaryText else Color.White, fontSize = if (number.isEmpty()) 20.sp else 32.sp, maxLines = 1)
+                    }
+                    val padRows = listOf(listOf("1", "2", "3"), listOf("4", "5", "6"), listOf("7", "8", "9"), listOf("*", "0", "#"))
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        for (row in padRows) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                                for (d in row) {
+                                    Box(
+                                        modifier = Modifier.size(72.dp).clip(CircleShape).background(Color(0xFF333333)).clickable {
+                                            DtmfPlayer.playDigit(d)
+                                            number += d
+                                        },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(d, color = Color.White, fontSize = 28.sp)
+                                    }
+                                }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Spacer(modifier = Modifier.size(72.dp))
+                            Box(
+                                modifier = Modifier.size(72.dp).clip(CircleShape).background(IosGreen).clickable { if (number.isNotBlank()) onDialSecondCall(number) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Filled.Call, "Call", tint = Color.White, modifier = Modifier.size(30.dp))
+                            }
+                            Box(modifier = Modifier.size(72.dp), contentAlignment = Alignment.Center) {
+                                if (number.isNotEmpty()) {
+                                    Text("\\u232B", color = IosSecondaryText, fontSize = 26.sp, modifier = Modifier.clickable { number = number.dropLast(1) }.padding(12.dp))
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1148,14 +1747,36 @@ private fun KeypadDotsIcon(tint: Color, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun VideoCanvasIcon(tint: Color, modifier: Modifier = Modifier) {
+private fun HoldCanvasIcon(tint: Color, modifier: Modifier = Modifier) {
     Canvas(modifier = modifier) {
         val w = size.width; val h = size.height
-        drawRoundRect(tint, Offset(w * 0.12f, h * 0.28f), Size(w * 0.54f, h * 0.44f), CornerRadius(w * 0.10f))
-        val lens = Path().apply {
-            moveTo(w * 0.68f, h * 0.42f); lineTo(w * 0.90f, h * 0.28f); lineTo(w * 0.90f, h * 0.72f); lineTo(w * 0.68f, h * 0.58f); close()
-        }
-        drawPath(lens, tint)
+        drawRoundRect(tint, Offset(w * 0.24f, h * 0.18f), Size(w * 0.18f, h * 0.64f), CornerRadius(w * 0.06f))
+        drawRoundRect(tint, Offset(w * 0.58f, h * 0.18f), Size(w * 0.18f, h * 0.64f), CornerRadius(w * 0.06f))
+    }
+}
+
+@Composable
+private fun MergeCanvasIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width; val h = size.height; val stroke = w * 0.095f
+        drawLine(tint, Offset(w * 0.22f, h * 0.78f), Offset(w * 0.50f, h * 0.48f), stroke, StrokeCap.Round)
+        drawLine(tint, Offset(w * 0.78f, h * 0.78f), Offset(w * 0.50f, h * 0.48f), stroke, StrokeCap.Round)
+        drawLine(tint, Offset(w * 0.50f, h * 0.48f), Offset(w * 0.50f, h * 0.18f), stroke, StrokeCap.Round)
+        drawLine(tint, Offset(w * 0.50f, h * 0.18f), Offset(w * 0.34f, h * 0.34f), stroke, StrokeCap.Round)
+        drawLine(tint, Offset(w * 0.50f, h * 0.18f), Offset(w * 0.66f, h * 0.34f), stroke, StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun SwapCanvasIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width; val h = size.height; val stroke = w * 0.09f
+        drawLine(tint, Offset(w * 0.20f, h * 0.34f), Offset(w * 0.80f, h * 0.34f), stroke, StrokeCap.Round)
+        drawLine(tint, Offset(w * 0.64f, h * 0.20f), Offset(w * 0.80f, h * 0.34f), stroke, StrokeCap.Round)
+        drawLine(tint, Offset(w * 0.64f, h * 0.48f), Offset(w * 0.80f, h * 0.34f), stroke, StrokeCap.Round)
+        drawLine(tint, Offset(w * 0.80f, h * 0.66f), Offset(w * 0.20f, h * 0.66f), stroke, StrokeCap.Round)
+        drawLine(tint, Offset(w * 0.36f, h * 0.52f), Offset(w * 0.20f, h * 0.66f), stroke, StrokeCap.Round)
+        drawLine(tint, Offset(w * 0.36f, h * 0.80f), Offset(w * 0.20f, h * 0.66f), stroke, StrokeCap.Round)
     }
 }
 `,
@@ -1164,6 +1785,7 @@ private fun VideoCanvasIcon(tint: Color, modifier: Modifier = Modifier) {
     path: 'app/src/main/java/com/pahar/iosdialer/Screens.kt',
     content: `package com.pahar.iosdialer
 
+import android.app.Activity
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -1199,12 +1821,17 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 
 val IosGreen = Color(0xFF34C759)
 val IosRed = Color(0xFFFF3B30)
@@ -1215,6 +1842,22 @@ val IosSecondaryText = Color(0xFF8E8E93)
 
 @Composable
 fun IDialerTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
+    val view = LocalView.current
+    val bgColor = if (darkTheme) Color.Black else IosLightBg
+    val navColor = if (darkTheme) IosDarkCard else Color.White
+
+    // Automatically sync status bar & navigation bar with phone's system Day/Night mode
+    SideEffect {
+        val window = (view.context as? Activity)?.window ?: return@SideEffect
+        @Suppress("DEPRECATION")
+        window.statusBarColor = bgColor.toArgb()
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = navColor.toArgb()
+        val controller = WindowCompat.getInsetsController(window, view)
+        controller.isAppearanceLightStatusBars = !darkTheme
+        controller.isAppearanceLightNavigationBars = !darkTheme
+    }
+
     val scheme = if (darkTheme) {
         darkColorScheme(primary = IosBlue, background = Color.Black, surface = IosDarkCard, onBackground = Color.White, onSurface = Color.White)
     } else {
@@ -1307,7 +1950,10 @@ fun IDialerApp(
                         number = dialNumber,
                         onNumberChange = onDialNumberChange,
                         onCallClick = onPlaceCall,
-                        onVoiceClick = { onSelectTab(3) }
+                        onVoiceClick = {
+                            onSelectTab(3)
+                            onVoiceMicClick()
+                        }
                     )
                     else -> VoiceScreen(
                         state = voiceState,
@@ -1447,6 +2093,7 @@ private fun ContactsScreen(contacts: List<Contact>, onCallClick: (String) -> Uni
 @Composable
 private fun KeypadScreen(number: String, onNumberChange: (String) -> Unit, onCallClick: (String) -> Unit, onVoiceClick: () -> Unit) {
     val darkTheme = isSystemInDarkTheme()
+    val haptic = LocalHapticFeedback.current
     val primaryText = if (darkTheme) Color.White else Color.Black
     val keyBg = if (darkTheme) Color(0xFF333333) else Color(0xFFE5E5EA)
     val rows = listOf(listOf("1" to "", "2" to "ABC", "3" to "DEF"), listOf("4" to "GHI", "5" to "JKL", "6" to "MNO"), listOf("7" to "PQRS", "8" to "TUV", "9" to "WXYZ"), listOf("*" to "", "0" to "+", "#" to ""))
@@ -1463,7 +2110,20 @@ private fun KeypadScreen(number: String, onNumberChange: (String) -> Unit, onCal
                     for ((digit, letters) in row) {
                         Box(
                             modifier = Modifier.size(80.dp).clip(CircleShape).background(keyBg)
-                                .combinedClickable(onClick = { onNumberChange(number + digit) }, onLongClick = { if (digit == "0") onNumberChange("\$number+") }),
+                                .combinedClickable(
+                                    onClick = {
+                                        DtmfPlayer.playDigit(digit)
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onNumberChange(number + digit)
+                                    },
+                                    onLongClick = {
+                                        if (digit == "0") {
+                                            DtmfPlayer.playDigit("+")
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onNumberChange("\$number+")
+                                        }
+                                    }
+                                ),
                             contentAlignment = Alignment.Center
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1744,8 +2404,12 @@ import android.app.role.RoleManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
@@ -1778,8 +2442,12 @@ class MainActivity : ComponentActivity() {
     private var rolePromptShown = false
 
     private var isListeningForConfirmation = false
+    private var confirmRetryCount = 0
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var activeUtteranceId: String? = null
+    private var ttsFallbackRunnable: Runnable? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -1879,6 +2547,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        clearVoiceTimers()
         tts?.stop()
         tts?.shutdown()
         tts = null
@@ -1890,6 +2559,13 @@ class MainActivity : ComponentActivity() {
         handleDialIntent(intent)
     }
 
+    private fun clearVoiceTimers() {
+        activeUtteranceId = null
+        ttsFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        ttsFallbackRunnable = null
+        mainHandler.removeCallbacksAndMessages(null)
+    }
+
     private fun initTextToSpeech() {
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
@@ -1897,7 +2573,13 @@ class MainActivity : ComponentActivity() {
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
                     tts?.setLanguage(Locale.US)
                 }
-                tts?.setSpeechRate(0.98f)
+                tts?.setSpeechRate(0.96f)
+                tts?.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
                 ttsReady = true
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
@@ -1908,41 +2590,72 @@ class MainActivity : ComponentActivity() {
                     override fun onError(utteranceId: String?) {
                         runOnUiThread { handleTtsFinished(utteranceId) }
                     }
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        runOnUiThread { handleTtsFinished(utteranceId) }
+                    }
                 })
             }
         }
     }
 
     private fun handleTtsFinished(utteranceId: String?) {
-        when (utteranceId) {
-            "ASK_CONFIRM" -> {
-                if (voiceState.pendingResult != null && voiceState.pendingResult !is VoiceResult.NoMatch) {
-                    launchVoiceRecognition(forConfirmation = true)
-                } else {
-                    voiceState = voiceState.copy(stage = "idle")
-                }
-            }
-            "INFO_ONLY" -> {
+        if (utteranceId == null || utteranceId != activeUtteranceId) return
+        activeUtteranceId = null
+        ttsFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        ttsFallbackRunnable = null
+
+        if (utteranceId.startsWith("ASK_CONFIRM_")) {
+            val pending = voiceState.pendingResult
+            if (pending != null && pending !is VoiceResult.NoMatch) {
+                mainHandler.postDelayed({
+                    if (!isFinishing && voiceState.pendingResult != null) {
+                        launchVoiceRecognition(forConfirmation = true)
+                    }
+                }, 260L)
+            } else {
                 voiceState = voiceState.copy(stage = "idle")
             }
+        } else if (utteranceId.startsWith("INFO_ONLY_")) {
+            voiceState = voiceState.copy(stage = "idle")
         }
     }
 
-    private fun speakPrompt(text: String, utteranceId: String) {
+    private fun speakPrompt(text: String, prefix: String) {
+        clearVoiceTimers()
+        val utteranceId = "\${prefix}_\${System.currentTimeMillis()}"
+        activeUtteranceId = utteranceId
         voiceState = voiceState.copy(stage = "speaking", promptText = text)
-        val engine = tts
-        if (ttsReady && engine != null) {
-            val status = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-            if (status != TextToSpeech.SUCCESS) {
-                handleTtsFinished(utteranceId)
+
+        // Wait 400ms so Android's SpeechRecognizer finishes releasing mic audio focus before TTS speaks
+        mainHandler.postDelayed({
+            if (isFinishing || activeUtteranceId != utteranceId) return@postDelayed
+            val engine = tts
+            if (ttsReady && engine != null) {
+                val params = Bundle().apply {
+                    putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
+                    putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+                }
+                val fallbackDelay = (text.length * 95L + 1500L).coerceIn(3200L, 10000L)
+                val fallback = Runnable { handleTtsFinished(utteranceId) }
+                ttsFallbackRunnable = fallback
+                mainHandler.postDelayed(fallback, fallbackDelay)
+
+                val status = engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+                if (status != TextToSpeech.SUCCESS) {
+                    handleTtsFinished(utteranceId)
+                }
+            } else {
+                // Even if device TTS is unavailable, still open confirmation listening automatically
+                val fallback = Runnable { handleTtsFinished(utteranceId) }
+                ttsFallbackRunnable = fallback
+                mainHandler.postDelayed(fallback, 1100L)
             }
-        } else {
-            handleTtsFinished(utteranceId)
-        }
+        }, 400L)
     }
 
     private fun handleVoiceMicClick() {
         if (voiceState.stage == "speaking") {
+            clearVoiceTimers()
             tts?.stop()
             voiceState = voiceState.copy(stage = "idle")
             return
@@ -1956,11 +2669,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun resetVoiceFlow() {
+        clearVoiceTimers()
+        confirmRetryCount = 0
         tts?.stop()
         voiceState = VoiceUiState()
     }
 
     private fun handleInitialVoiceResult(spoken: List<String>) {
+        confirmRetryCount = 0
         val englishHeard = toEnglishScript(spoken.firstOrNull().orEmpty())
         val parsed = parseVoiceCommand(spoken, contactsList)
         voiceState = VoiceUiState(
@@ -2009,11 +2725,20 @@ class MainActivity : ComponentActivity() {
                 speakPrompt("Call cancelled.", "INFO_ONLY")
             }
             is VoiceConfirmOutcome.Unclear -> {
-                voiceState = voiceState.copy(
-                    stage = "idle",
-                    replyEnglish = outcome.heardEnglish,
-                    statusNote = "Reply clear nahi tha. Mic tap karke Yes, No, ya number bolo."
-                )
+                if (confirmRetryCount < 1) {
+                    confirmRetryCount++
+                    voiceState = voiceState.copy(
+                        replyEnglish = outcome.heardEnglish,
+                        statusNote = "Reply clear nahi tha, dobara puch raha hoon\\u2026"
+                    )
+                    speakPrompt("I did not catch that. Please say yes, no, or the number.", "ASK_CONFIRM")
+                } else {
+                    voiceState = voiceState.copy(
+                        stage = "idle",
+                        replyEnglish = outcome.heardEnglish,
+                        statusNote = "Reply clear nahi tha. Mic tap karke Yes, No, ya number bolo."
+                    )
+                }
             }
         }
     }
@@ -2074,6 +2799,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchVoiceRecognition(forConfirmation: Boolean) {
+        clearVoiceTimers()
+        tts?.stop()
         isListeningForConfirmation = forConfirmation
         voiceState = voiceState.copy(
             stage = if (forConfirmation) "listening_confirm" else "listening_command",
