@@ -11,6 +11,7 @@ import {
   PhoneOutgoing,
   Plus,
   Search,
+  Settings,
   Star,
   Trash2,
   UserPlus,
@@ -926,6 +927,7 @@ interface KeypadTabProps {
   onNumberChange: (next: string) => void;
   onCall: (number: string, name?: string | null) => void;
   onSaveTypedNumber: (number: string) => void;
+  onOpenSettings?: () => void;
 }
 
 const KEYPAD_ROWS: Array<Array<{ digit: string; letters: string }>> = [
@@ -962,6 +964,7 @@ export function KeypadTab({
   onNumberChange,
   onCall,
   onSaveTypedNumber,
+  onOpenSettings,
 }: KeypadTabProps) {
   const zeroHoldTimer = useRef<number | null>(null);
   const longPressedZero = useRef(false);
@@ -982,7 +985,20 @@ export function KeypadTab({
   const showCopiedBanner = Boolean(copiedNumber && copiedNumber !== number.trim());
 
   return (
-    <div className="flex h-full flex-col justify-between px-6 pt-4 pb-20 lg:pb-20 select-none">
+    <div className="flex h-full flex-col justify-between px-6 pt-3 pb-20 lg:pb-20 select-none">
+      <div className="flex min-h-[36px] items-center justify-end">
+        {onOpenSettings && (
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            aria-label="Open Settings"
+            title="Settings"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-black/5 transition-colors hover:bg-black/10 dark:bg-white/10 dark:hover:bg-white/15"
+          >
+            <Settings className="h-[18px] w-[18px] text-[#0A84FF]" />
+          </button>
+        )}
+      </div>
 
       <div className="flex min-h-[82px] flex-col items-center justify-center px-2 text-center">
         <span className="max-w-full truncate font-mono text-[36px] font-normal tracking-tight tabular-nums text-black dark:text-white">

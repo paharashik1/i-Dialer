@@ -158,6 +158,7 @@ dependencies {
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -217,7 +218,7 @@ dependencies {
         <service
             android:name=".CallService"
             android:exported="true"
-            android:foregroundServiceType="phoneCall"
+            android:foregroundServiceType="phoneCall|microphone"
             android:permission="android.permission.BIND_INCALL_SERVICE">
             <meta-data
                 android:name="android.telecom.IN_CALL_SERVICE_UI"
@@ -1466,6 +1467,8 @@ object CallHolder {
         private set
     var isRecording by mutableStateOf(false)
         private set
+    var recordingLabel by mutableStateOf("REC")
+        private set
     var recordingError by mutableStateOf<String?>(null)
         private set
     var recordingsTick by mutableIntStateOf(0)
@@ -1480,6 +1483,10 @@ object CallHolder {
     private var currentRecordingContext: Context? = null
     private var activeRecordingCall: Call? = null
     private var manualStopForCall: Call? = null
+    private var recordingSessionId = 0
+    private var recordingSourceIndex = 0
+    private var recordingHasSignal = false
+    private var amplitudeCheckRunnable: Runnable? = null
 
     private val callCallback = object : Call.Callback() {
         override fun onStateChanged(call: Call, state: Int) {
@@ -1640,9 +1647,76 @@ object CallHolder {
     }
 
     @Suppress("DEPRECATION")
-    private fun startRecording(context: Context, call: Call) {
-        stopRecording()
+    private fun recordingSources(): IntArray = intArrayOf(
+        MediaRecorder.AudioSource.VOICE_CALL,
+        MediaRecorder.AudioSource.VOICE_RECOGNITION,
+        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+        MediaRecorder.AudioSource.MIC
+    )
+
+    private fun labelForSourceIndex(index: Int): String =
+        if (index == 0) "REC" else "REC (Mic)"
+
+    private fun cancelAmplitudeMonitor() {
+        amplitudeCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        amplitudeCheckRunnable = null
+    }
+
+    private fun startAmplitudeMonitor(sessionId: Int, call: Call, sourceIndex: Int, context: Context) {
+        cancelAmplitudeMonitor()
+        var checks = 0
+        var peakAmp = 0
+        val maxChecksBeforeSwitch = 8 // ~2.0 seconds at 250ms interval
+        val checker = object : Runnable {
+            override fun run() {
+                if (!isRecording || recordingSessionId != sessionId || activeRecordingCall != call) {
+                    return
+                }
+                val rec = mediaRecorder ?: return
+                val amp = try { rec.maxAmplitude } catch (_: Throwable) { 0 }
+                if (amp > peakAmp) peakAmp = amp
+                checks++
+
+                if (peakAmp > 25) {
+                    recordingHasSignal = true
+                    if (recordingError?.startsWith("No audio") == true || recordingError?.startsWith("OS muted") == true) {
+                        recordingError = null
+                    }
+                    // Signal confirmed — no need to keep polling
+                    cancelAmplitudeMonitor()
+                    return
+                }
+
+                if (checks >= maxChecksBeforeSwitch) {
+                    val sources = recordingSources()
+                    if (sourceIndex + 1 < sources.size && readCallState(call) == Call.STATE_ACTIVE) {
+                        // This audio source returned pure digital silence — silently discard & try the next source
+                        stopRecording(publish = false)
+                        startRecording(context, call, startIndex = sourceIndex + 1)
+                        return
+                    }
+                    // Even the last source (MIC) is reading 0 amplitude right now
+                    recordingError = "No audio yet — try Speaker"
+                    if (checks < 24) {
+                        mainHandler.postDelayed(this, 500L)
+                    }
+                    return
+                }
+
+                mainHandler.postDelayed(this, 250L)
+            }
+        }
+        amplitudeCheckRunnable = checker
+        mainHandler.postDelayed(checker, 350L)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun startRecording(context: Context, call: Call, startIndex: Int = 0) {
+        stopRecording(publish = false)
         val appCtx = context.applicationContext
+        // Android 11-14 requires foregroundServiceType="microphone" BEFORE starting audio capture
+        serviceRef?.promoteForegroundForRecording(enableMicType = true)
+
         val tmpDir = getTempRecordingsDir(appCtx)
         val rawNumber = call.details?.handle?.schemeSpecificPart.orEmpty().trim()
         val safeNumber = rawNumber
@@ -1654,14 +1728,10 @@ object CallHolder {
         val displayName = "call_\${safeNumber}_\${stamp}.m4a"
         val outFile = File(tmpDir, displayName)
 
-        val sources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_CALL,
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            MediaRecorder.AudioSource.MIC
-        )
-
+        val sources = recordingSources()
         var started = false
-        for (source in sources) {
+        for (idx in startIndex until sources.size) {
+            val source = sources[idx]
             var rec: MediaRecorder? = null
             try {
                 rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -1672,22 +1742,29 @@ object CallHolder {
                 rec.setAudioSource(source)
                 rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                 rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                rec.setAudioSamplingRate(16000)
-                rec.setAudioEncodingBitRate(64000)
+                rec.setAudioSamplingRate(44100)
+                rec.setAudioEncodingBitRate(96000)
                 rec.setAudioChannels(1)
                 rec.setOutputFile(outFile.absolutePath)
                 rec.prepare()
                 rec.start()
+
+                val mySession = ++recordingSessionId
                 mediaRecorder = rec
                 currentRecordingFile = outFile
                 currentRecordingDisplayName = displayName
                 currentRecordingContext = appCtx
                 activeRecordingCall = call
+                recordingSourceIndex = idx
+                recordingHasSignal = false
+                recordingLabel = labelForSourceIndex(idx)
                 isRecording = true
                 recordingError = null
                 started = true
+                startAmplitudeMonitor(mySession, call, idx, appCtx)
                 break
             } catch (_: Throwable) {
+                try { rec?.reset() } catch (_: Exception) {}
                 try { rec?.release() } catch (_: Exception) {}
                 try { if (outFile.exists()) outFile.delete() } catch (_: Exception) {}
             }
@@ -1698,11 +1775,15 @@ object CallHolder {
             currentRecordingFile = null
             currentRecordingDisplayName = null
             currentRecordingContext = null
+            recordingLabel = "REC"
             recordingError = "Recorder blocked on device"
+            serviceRef?.syncProximityAndNotification()
         }
     }
 
-    fun stopRecording() {
+    fun stopRecording(publish: Boolean = true) {
+        cancelAmplitudeMonitor()
+        recordingSessionId++
         val rec = mediaRecorder
         val file = currentRecordingFile
         val displayName = currentRecordingDisplayName
@@ -1712,6 +1793,8 @@ object CallHolder {
         currentRecordingDisplayName = null
         currentRecordingContext = null
         activeRecordingCall = null
+        recordingHasSignal = false
+        recordingLabel = "REC"
         val wasRecording = isRecording
         isRecording = false
         if (rec != null) {
@@ -1721,8 +1804,8 @@ object CallHolder {
             try { rec.reset() } catch (_: Throwable) {}
             try { rec.release() } catch (_: Throwable) {}
         }
-        if (file != null && displayName != null && appCtx != null) {
-            if (file.exists() && file.length() >= 128L) {
+        if (file != null) {
+            if (publish && displayName != null && appCtx != null && file.exists() && file.length() >= 128L) {
                 val fileToPublish = file
                 val nameToPublish = displayName
                 val ctxToPublish = appCtx
@@ -1734,8 +1817,9 @@ object CallHolder {
                 try { if (file.exists()) file.delete() } catch (_: Exception) {}
             }
         }
-        if (wasRecording || rec != null) {
+        if (publish && (wasRecording || rec != null)) {
             recordingsTick++
+            serviceRef?.syncProximityAndNotification()
         }
     }
 
@@ -1891,8 +1975,14 @@ class CallService : InCallService() {
     fun syncProximityAndNotification() {
         serviceHandler.post {
             updateProximityWakeLock()
-            updateCallNotification()
+            updateCallNotification(includeMicrophoneType = CallHolder.isRecording)
         }
+    }
+
+    fun promoteForegroundForRecording(enableMicType: Boolean) {
+        try {
+            updateCallNotification(includeMicrophoneType = enableMicType)
+        } catch (_: Exception) {}
     }
 
     // Hardware proximity sensor: screen turns off automatically when held near ear during a call
@@ -1982,7 +2072,7 @@ class CallService : InCallService() {
     }
 
     // Native CallStyle foreground notification powers Vivo/iQOO Origin Island & Android status-bar call pill
-    private fun updateCallNotification() {
+    private fun updateCallNotification(includeMicrophoneType: Boolean = false) {
         val nm = getSystemService(NotificationManager::class.java) ?: return
         val primary = CallHolder.primaryCall
         if (primary == null || CallHolder.calls.isEmpty()) {
@@ -2014,7 +2104,7 @@ class CallService : InCallService() {
                         serviceHandler.post {
                             nameCache[rawNumber] = resolved
                             pendingLookups.remove(rawNumber)
-                            updateCallNotification()
+                            updateCallNotification(includeMicrophoneType = CallHolder.isRecording)
                         }
                     }
                 }
@@ -2107,17 +2197,23 @@ class CallService : InCallService() {
         }
 
         val notification = builder.build()
+        val hasMicPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && includeMicrophoneType && hasMicPerm) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        } else {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+        }
         try {
-            startForeground(
-                CALL_NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
-            )
+            startForeground(CALL_NOTIFICATION_ID, notification, serviceType)
         } catch (_: Exception) {
             try {
-                nm.notify(CALL_NOTIFICATION_ID, notification)
-            } catch (_: SecurityException) {
+                startForeground(CALL_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
             } catch (_: Exception) {
+                try {
+                    nm.notify(CALL_NOTIFICATION_ID, notification)
+                } catch (_: SecurityException) {
+                } catch (_: Exception) {
+                }
             }
         }
     }
@@ -2381,7 +2477,7 @@ private fun InCallScreen(onFinish: () -> Unit) {
                         }
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (isRec) "REC" else "Record",
+                            text = if (isRec) CallHolder.recordingLabel else "Record",
                             color = if (isRec) Color(0xFFFFD1CE) else Color.White,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
@@ -2950,6 +3046,7 @@ import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -3042,6 +3139,9 @@ data class VoiceUiState(
 fun IDialerApp(
     hasPermissions: Boolean,
     isDefaultDialer: Boolean,
+    darkTheme: Boolean,
+    themeMode: String,
+    onSelectThemeMode: (String) -> Unit,
     selectedTab: Int,
     onSelectTab: (Int) -> Unit,
     onStepBackTab: () -> Unit,
@@ -3065,6 +3165,7 @@ fun IDialerApp(
     onSaveContact: (String) -> Unit,
     onReturnToCall: () -> Unit,
     updateState: UpdateUiState,
+    onCheckForUpdates: () -> Unit,
     onInstallUpdate: () -> Unit,
     onDismissUpdate: () -> Unit,
     autoCallRecordEnabled: Boolean,
@@ -3073,13 +3174,19 @@ fun IDialerApp(
     onDeleteRecording: (CallRecordingFile) -> Unit,
     onRefreshRecordings: () -> Unit
 ) {
-    val darkTheme = isSystemInDarkTheme()
     val bgColor = if (darkTheme) Color.Black else IosLightBg
     val barColor = if (darkTheme) IosDarkCard else Color.White
+    val sheetBg = if (darkTheme) Color(0xFF1C1C1E) else IosLightBg
+    val innerCardBg = if (darkTheme) Color(0xFF2C2C2E) else Color.White
+    val primaryText = if (darkTheme) Color.White else Color.Black
+    val dividerColor = if (darkTheme) Color(0xFF3A3A3C) else Color(0xFFE5E5EA)
+
+    var showSettingsSheet by remember { mutableStateOf(false) }
 
     if (!hasPermissions) {
         PermissionNeededScreen(
             bgColor = bgColor,
+            darkTheme = darkTheme,
             isDefaultDialer = isDefaultDialer,
             onRequestDefaultDialer = onRequestDefaultDialer,
             onRequestPermissions = onRequestPermissions,
@@ -3088,8 +3195,11 @@ fun IDialerApp(
         return
     }
 
-    // Step-by-step Back navigation: non-Keypad tabs step back until Keypad (2); Keypad exits app
-    BackHandler(enabled = selectedTab != 2) {
+    // Step-by-step Back navigation: Settings -> non-Keypad tabs -> Keypad (2) -> exit app
+    BackHandler(enabled = showSettingsSheet) {
+        showSettingsSheet = false
+    }
+    BackHandler(enabled = !showSettingsSheet && selectedTab != 2) {
         onStepBackTab()
     }
 
@@ -3136,24 +3246,29 @@ fun IDialerApp(
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         when (selectedTab) {
                             0 -> RecentsScreen(
+                                darkTheme = darkTheme,
                                 recents = recents,
                                 contacts = contacts,
                                 onCallClick = onPlaceCall,
-                                onSaveContactClick = onSaveContact,
-                                autoCallRecordEnabled = autoCallRecordEnabled,
-                                savedRecordings = savedRecordings,
-                                onToggleAutoCallRecord = onToggleAutoCallRecord,
-                                onDeleteRecording = onDeleteRecording,
-                                onRefreshRecordings = onRefreshRecordings
+                                onSaveContactClick = onSaveContact
                             )
-                            1 -> ContactsScreen(contacts = contacts, onCallClick = onPlaceCall)
+                            1 -> ContactsScreen(
+                                darkTheme = darkTheme,
+                                contacts = contacts,
+                                onCallClick = onPlaceCall
+                            )
                             else -> KeypadScreen(
+                                darkTheme = darkTheme,
                                 number = dialNumber,
                                 copiedNumber = copiedPhoneNumber,
                                 onPasteCopied = onPasteCopiedNumber,
                                 onDismissCopied = onDismissCopiedNumber,
                                 onNumberChange = onDialNumberChange,
-                                onCallClick = onPlaceCall
+                                onCallClick = onPlaceCall,
+                                onOpenSettings = {
+                                    onRefreshRecordings()
+                                    showSettingsSheet = true
+                                }
                             )
                         }
                     }
@@ -3167,6 +3282,34 @@ fun IDialerApp(
                         .padding(end = 30.dp, bottom = 14.dp)
                 )
             }
+        }
+
+        if (showSettingsSheet) {
+            AppSettingsSheet(
+                sheetBg = sheetBg,
+                innerCardBg = innerCardBg,
+                primaryText = primaryText,
+                dividerColor = dividerColor,
+                isDefaultDialer = isDefaultDialer,
+                themeMode = themeMode,
+                onSelectThemeMode = onSelectThemeMode,
+                voicePersona = voiceState.voicePersona,
+                onSelectVoicePersona = onSelectVoicePersona,
+                onOpenVoiceDialer = {
+                    showSettingsSheet = false
+                    onVoiceFabClick()
+                },
+                autoCallRecordEnabled = autoCallRecordEnabled,
+                recordings = savedRecordings,
+                onToggleAutoRecord = onToggleAutoCallRecord,
+                onDeleteRecording = onDeleteRecording,
+                onRequestDefaultDialer = onRequestDefaultDialer,
+                onOpenAppSettings = onOpenAppSettings,
+                updateState = updateState,
+                onCheckForUpdates = onCheckForUpdates,
+                onInstallUpdate = onInstallUpdate,
+                onClose = { showSettingsSheet = false }
+            )
         }
 
         if (voiceState.isOpen) {
@@ -3416,12 +3559,12 @@ private fun GlowingVoiceMicButton(
 @Composable
 private fun PermissionNeededScreen(
     bgColor: Color,
+    darkTheme: Boolean,
     isDefaultDialer: Boolean,
     onRequestDefaultDialer: () -> Unit,
     onRequestPermissions: () -> Unit,
     onOpenAppSettings: () -> Unit
 ) {
-    val darkTheme = isSystemInDarkTheme()
     val cardColor = if (darkTheme) IosDarkCard else Color.White
     val titleColor = if (darkTheme) Color.White else Color.Black
     Box(modifier = Modifier.fillMaxSize().background(bgColor).padding(24.dp), contentAlignment = Alignment.Center) {
@@ -3462,17 +3605,12 @@ private data class MergedRecentGroup(
 
 @Composable
 private fun RecentsScreen(
+    darkTheme: Boolean,
     recents: List<RecentCall>,
     contacts: List<Contact>,
     onCallClick: (String) -> Unit,
-    onSaveContactClick: (String) -> Unit,
-    autoCallRecordEnabled: Boolean,
-    savedRecordings: List<CallRecordingFile>,
-    onToggleAutoCallRecord: (Boolean) -> Unit,
-    onDeleteRecording: (CallRecordingFile) -> Unit,
-    onRefreshRecordings: () -> Unit
+    onSaveContactClick: (String) -> Unit
 ) {
-    val darkTheme = isSystemInDarkTheme()
     val cardColor = if (darkTheme) IosDarkCard else Color.White
     val sheetBg = if (darkTheme) Color(0xFF1C1C1E) else IosLightBg
     val innerCardBg = if (darkTheme) Color(0xFF2C2C2E) else Color.White
@@ -3483,12 +3621,8 @@ private fun RecentsScreen(
 
     var showMissedOnly by remember { mutableStateOf(false) }
     var selectedGroupKey by remember { mutableStateOf<String?>(null) }
-    var showRecordingsSheet by remember { mutableStateOf(false) }
 
-    BackHandler(enabled = showRecordingsSheet) {
-        showRecordingsSheet = false
-    }
-    BackHandler(enabled = !showRecordingsSheet && selectedGroupKey != null) {
+    BackHandler(enabled = selectedGroupKey != null) {
         selectedGroupKey = null
     }
 
@@ -3554,7 +3688,7 @@ private fun RecentsScreen(
             Row(
                 modifier = Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.Start
             ) {
                 Surface(color = filterTrackBg, shape = RoundedCornerShape(8.dp)) {
                     Row(modifier = Modifier.padding(2.dp)) {
@@ -3576,32 +3710,6 @@ private fun RecentsScreen(
                         ) {
                             Text("Missed", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (showMissedOnly) primaryText else IosSecondaryText)
                         }
-                    }
-                }
-                Surface(
-                    color = if (autoCallRecordEnabled) IosRed.copy(alpha = 0.14f) else filterTrackBg,
-                    shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable {
-                            onRefreshRecordings()
-                            showRecordingsSheet = true
-                        }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Canvas(modifier = Modifier.size(7.dp)) {
-                            drawCircle(color = if (autoCallRecordEnabled) IosRed else IosSecondaryText)
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Auto Rec",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (autoCallRecordEnabled) IosRed else primaryText
-                        )
                     }
                 }
             }
@@ -3830,32 +3938,30 @@ private fun RecentsScreen(
                 }
             }
         }
-        if (showRecordingsSheet) {
-            CallRecordingSheet(
-                autoCallRecordEnabled = autoCallRecordEnabled,
-                recordings = savedRecordings,
-                sheetBg = sheetBg,
-                innerCardBg = innerCardBg,
-                primaryText = primaryText,
-                dividerColor = dividerColor,
-                onToggleAutoRecord = onToggleAutoCallRecord,
-                onDeleteRecording = onDeleteRecording,
-                onClose = { showRecordingsSheet = false }
-            )
-        }
     }
 }
 
 @Composable
-private fun CallRecordingSheet(
-    autoCallRecordEnabled: Boolean,
-    recordings: List<CallRecordingFile>,
+private fun AppSettingsSheet(
     sheetBg: Color,
     innerCardBg: Color,
     primaryText: Color,
     dividerColor: Color,
+    isDefaultDialer: Boolean,
+    themeMode: String,
+    onSelectThemeMode: (String) -> Unit,
+    voicePersona: String,
+    onSelectVoicePersona: (String) -> Unit,
+    onOpenVoiceDialer: () -> Unit,
+    autoCallRecordEnabled: Boolean,
+    recordings: List<CallRecordingFile>,
     onToggleAutoRecord: (Boolean) -> Unit,
     onDeleteRecording: (CallRecordingFile) -> Unit,
+    onRequestDefaultDialer: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+    updateState: UpdateUiState,
+    onCheckForUpdates: () -> Unit,
+    onInstallUpdate: () -> Unit,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -3889,10 +3995,14 @@ private fun CallRecordingSheet(
             shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 560.dp)
+                .heightIn(max = 640.dp)
                 .clickable(enabled = false) {}
         ) {
-            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 14.dp)
+            ) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterHorizontally)
@@ -3901,13 +4011,13 @@ private fun CallRecordingSheet(
                         .clip(RoundedCornerShape(999.dp))
                         .background(IosSecondaryText.copy(alpha = 0.45f))
                 )
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(12.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Call Recording", color = primaryText, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text("Settings", color = primaryText, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                     TextButton(onClick = {
                         stopPlayback()
                         onClose()
@@ -3915,139 +4025,264 @@ private fun CallRecordingSheet(
                         Text("Done", color = IosBlue, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
-                Spacer(modifier = Modifier.height(8.dp))
-                Surface(color = innerCardBg, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text("Auto Call Record", color = primaryText, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text("Optional \\u00B7 Off by default", color = IosSecondaryText, fontSize = 12.sp)
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    // 1. Call Recording (Optional)
+                    Column {
+                        Text("Call Recording (Optional)", color = IosSecondaryText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp, bottom = 6.dp))
+                        Surface(color = innerCardBg, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                            Column {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                        Text("Auto Call Record", color = primaryText, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = if (autoCallRecordEnabled) "Records automatically when a call connects" else "Off by default — enable anytime",
+                                            color = IosSecondaryText,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                    Switch(
+                                        checked = autoCallRecordEnabled,
+                                        onCheckedChange = onToggleAutoRecord,
+                                        colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = IosGreen)
+                                    )
+                                }
+                                if (recordings.isNotEmpty()) {
+                                    HorizontalDivider(color = dividerColor, thickness = 0.5.dp)
+                                    Text(
+                                        text = "Saved Recordings (\${recordings.size})",
+                                        color = IosSecondaryText,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                    )
+                                    recordings.forEachIndexed { idx, rec ->
+                                        val isPlaying = playingId == rec.id
+                                        val sizeKb = (rec.sizeBytes / 1024L).coerceAtLeast(1L)
+                                        val sizeLabel = if (sizeKb >= 1024L) {
+                                            String.format(Locale.US, "%.1f MB", sizeKb / 1024f)
+                                        } else {
+                                            "\${sizeKb} KB"
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 9.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            IconButton(
+                                                onClick = {
+                                                    if (isPlaying) {
+                                                        stopPlayback()
+                                                    } else {
+                                                        stopPlayback()
+                                                        try {
+                                                            val mp = MediaPlayer().apply {
+                                                                if (rec.uri != null) {
+                                                                    setDataSource(context, rec.uri)
+                                                                } else if (rec.file != null) {
+                                                                    setDataSource(rec.file.absolutePath)
+                                                                }
+                                                                prepare()
+                                                                setOnCompletionListener { stopPlayback() }
+                                                                start()
+                                                            }
+                                                            activePlayer = mp
+                                                            playingId = rec.id
+                                                        } catch (_: Exception) {
+                                                            stopPlayback()
+                                                        }
+                                                    }
+                                                },
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (isPlaying) IosRed.copy(alpha = 0.16f) else IosBlue.copy(alpha = 0.14f))
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (isPlaying) Icons.Filled.Clear else Icons.Filled.PlayArrow,
+                                                    contentDescription = if (isPlaying) "Stop" else "Play",
+                                                    tint = if (isPlaying) IosRed else IosBlue,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                            Spacer(modifier = Modifier.width(12.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(rec.number, color = primaryText, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text("\${fmt.format(Date(rec.dateMillis))} \\u00B7 \$sizeLabel", color = IosSecondaryText, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    if (isPlaying) stopPlayback()
+                                                    onDeleteRecording(rec)
+                                                },
+                                                modifier = Modifier.size(34.dp)
+                                            ) {
+                                                Icon(Icons.Filled.Delete, contentDescription = "Delete recording", tint = IosRed, modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                        if (idx < recordings.lastIndex) {
+                                            HorizontalDivider(color = dividerColor, thickness = 0.5.dp, modifier = Modifier.padding(start = 60.dp))
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        Switch(
-                            checked = autoCallRecordEnabled,
-                            onCheckedChange = onToggleAutoRecord,
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Color.White,
-                                checkedTrackColor = IosGreen
-                            )
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "Saved as .m4a in folder: \${getCallRecordingsDisplayPath()}. Some Android versions restrict call audio to microphone only.",
-                    color = IosSecondaryText,
-                    fontSize = 11.sp
-                )
-                Spacer(modifier = Modifier.height(14.dp))
-                Text(
-                    text = "Saved Recordings (\${recordings.size})",
-                    color = IosSecondaryText,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(bottom = 6.dp)
-                )
-                if (recordings.isEmpty()) {
-                    Surface(color = innerCardBg, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            text = "No call recordings yet",
+                            text = "Saved as .m4a in folder: \${getCallRecordingsDisplayPath()}. Some Android versions mute earpiece call audio unless Speaker is ON.",
                             color = IosSecondaryText,
-                            fontSize = 14.sp,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 20.dp)
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(start = 4.dp, top = 5.dp)
                         )
                     }
-                } else {
-                    Surface(color = innerCardBg, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                        LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp)) {
-                            itemsIndexed(recordings, key = { _, rec -> rec.id }) { idx, rec ->
-                                val isPlaying = playingId == rec.id
-                                val sizeKb = (rec.sizeBytes / 1024L).coerceAtLeast(1L)
-                                val sizeLabel = if (sizeKb >= 1024L) {
-                                    String.format(Locale.US, "%.1f MB", sizeKb / 1024f)
-                                } else {
-                                    "\${sizeKb} KB"
+
+                    // 2. Voice Assistant
+                    Column {
+                        Text("Voice Assistant", color = IosSecondaryText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp, bottom = 6.dp))
+                        Surface(color = innerCardBg, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(14.dp)) {
+                                Text("Voice Persona", color = primaryText, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    listOf("Breeze", "Sol", "Cove").forEach { p ->
+                                        val selected = voicePersona == p
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(if (selected) IosBlue else sheetBg)
+                                                .clickable { onSelectVoicePersona(p) }
+                                                .padding(vertical = 9.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(p, color = if (selected) Color.White else primaryText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Button(
+                                    onClick = {
+                                        stopPlayback()
+                                        onOpenVoiceDialer()
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = IosBlue.copy(alpha = 0.14f), contentColor = IosBlue),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth().height(42.dp)
+                                ) {
+                                    Text("Open Voice Dialer", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Appearance (Day-Night Mode)
+                    Column {
+                        Text("Day-Night Mode", color = IosSecondaryText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp, bottom = 6.dp))
+                        Surface(color = innerCardBg, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                            Row(modifier = Modifier.fillMaxWidth().padding(6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf("system" to "Auto", "light" to "Light", "dark" to "Dark").forEach { (mode, label) ->
+                                    val active = themeMode == mode
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (active) IosBlue else Color.Transparent)
+                                            .clickable { onSelectThemeMode(mode) }
+                                            .padding(vertical = 9.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(label, color = if (active) Color.White else primaryText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 4. Phone & Permissions
+                    Column {
+                        Text("Phone & Permissions", color = IosSecondaryText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp, bottom = 6.dp))
+                        Surface(color = innerCardBg, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                            Column {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Default Phone App", color = primaryText, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                                        Text(
+                                            text = if (isDefaultDialer) "Active" else "Not set as default",
+                                            color = if (isDefaultDialer) IosGreen else IosSecondaryText,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                    if (!isDefaultDialer) {
+                                        TextButton(onClick = onRequestDefaultDialer) {
+                                            Text("Set Default", color = IosBlue, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                                HorizontalDivider(color = dividerColor, thickness = 0.5.dp, modifier = Modifier.padding(start = 14.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onOpenAppSettings() }
+                                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("App Info & Permissions", color = IosBlue, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                                }
+                            }
+                        }
+                    }
+
+                    // 5. App Updates
+                    Column {
+                        Text("App Updates", color = IosSecondaryText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp, bottom = 6.dp))
+                        Surface(color = innerCardBg, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                            Column {
+                                val available = updateState.available
+                                if (available != null) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("Update Available", color = primaryText, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                            Text("iDialer v\${available.versionName}", color = IosSecondaryText, fontSize = 12.sp)
+                                        }
+                                        Button(
+                                            onClick = onInstallUpdate,
+                                            colors = ButtonDefaults.buttonColors(containerColor = IosGreen),
+                                            shape = RoundedCornerShape(999.dp),
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                                            modifier = Modifier.height(34.dp)
+                                        ) {
+                                            Text("Update", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                    HorizontalDivider(color = dividerColor, thickness = 0.5.dp, modifier = Modifier.padding(start = 14.dp))
                                 }
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 11.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                        .clickable { onCheckForUpdates() }
+                                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    IconButton(
-                                        onClick = {
-                                            if (isPlaying) {
-                                                stopPlayback()
-                                            } else {
-                                                stopPlayback()
-                                                try {
-                                                    val mp = MediaPlayer().apply {
-                                                        if (rec.uri != null) {
-                                                            setDataSource(context, rec.uri)
-                                                        } else if (rec.file != null) {
-                                                            setDataSource(rec.file.absolutePath)
-                                                        }
-                                                        prepare()
-                                                        setOnCompletionListener { stopPlayback() }
-                                                        start()
-                                                    }
-                                                    activePlayer = mp
-                                                    playingId = rec.id
-                                                } catch (_: Exception) {
-                                                    stopPlayback()
-                                                }
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .size(34.dp)
-                                            .clip(CircleShape)
-                                            .background(if (isPlaying) IosRed.copy(alpha = 0.16f) else IosBlue.copy(alpha = 0.14f))
-                                    ) {
-                                        Icon(
-                                            imageVector = if (isPlaying) Icons.Filled.Clear else Icons.Filled.PlayArrow,
-                                            contentDescription = if (isPlaying) "Stop" else "Play",
-                                            tint = if (isPlaying) IosRed else IosBlue,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = rec.number,
-                                            color = primaryText,
-                                            fontSize = 15.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = "\${fmt.format(Date(rec.dateMillis))} \\u00B7 \$sizeLabel",
-                                            color = IosSecondaryText,
-                                            fontSize = 12.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            if (isPlaying) stopPlayback()
-                                            onDeleteRecording(rec)
-                                        },
-                                        modifier = Modifier.size(34.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Delete,
-                                            contentDescription = "Delete recording",
-                                            tint = IosRed,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                                if (idx < recordings.lastIndex) {
-                                    HorizontalDivider(color = dividerColor, thickness = 0.5.dp, modifier = Modifier.padding(start = 60.dp))
+                                    Text("Check for Updates", color = IosBlue, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                                 }
                             }
                         }
@@ -4059,8 +4294,7 @@ private fun CallRecordingSheet(
 }
 
 @Composable
-private fun ContactsScreen(contacts: List<Contact>, onCallClick: (String) -> Unit) {
-    val darkTheme = isSystemInDarkTheme()
+private fun ContactsScreen(darkTheme: Boolean, contacts: List<Contact>, onCallClick: (String) -> Unit) {
     val cardColor = if (darkTheme) IosDarkCard else Color.White
     val primaryText = if (darkTheme) Color.White else Color.Black
     val dividerColor = if (darkTheme) Color(0xFF2C2C2E) else Color(0xFFE5E5EA)
@@ -4112,21 +4346,23 @@ private fun ContactsScreen(contacts: List<Contact>, onCallClick: (String) -> Uni
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun KeypadScreen(
+    darkTheme: Boolean,
     number: String,
     copiedNumber: String?,
     onPasteCopied: () -> Unit,
     onDismissCopied: () -> Unit,
     onNumberChange: (String) -> Unit,
-    onCallClick: (String) -> Unit
+    onCallClick: (String) -> Unit,
+    onOpenSettings: () -> Unit
 ) {
-    val darkTheme = isSystemInDarkTheme()
     val haptic = LocalHapticFeedback.current
     val primaryText = if (darkTheme) Color.White else Color.Black
     val keyBg = if (darkTheme) Color(0xFF333333) else Color(0xFFE5E5EA)
+    val settingsChipBg = if (darkTheme) Color(0xFF1C1C1E) else Color(0xFFE5E5EA)
     val showCopiedChip = !copiedNumber.isNullOrBlank() && copiedNumber != number.trim()
     val rows = listOf(listOf("1" to "", "2" to "ABC", "3" to "DEF"), listOf("4" to "GHI", "5" to "JKL", "6" to "MNO"), listOf("7" to "PQRS", "8" to "TUV", "9" to "WXYZ"), listOf("*" to "", "0" to "+", "#" to ""))
     Column(
-        modifier = Modifier.fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 86.dp),
+        modifier = Modifier.fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 8.dp, bottom = 86.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
     ) {
@@ -4134,7 +4370,30 @@ private fun KeypadScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Box(modifier = Modifier.fillMaxWidth().height(56.dp), contentAlignment = Alignment.Center) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = settingsChipBg,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { onOpenSettings() }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Filled.Settings,
+                            contentDescription = "Settings",
+                            tint = IosBlue,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+            Box(modifier = Modifier.fillMaxWidth().height(54.dp), contentAlignment = Alignment.Center) {
                 Text(number, color = primaryText, fontSize = 36.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
             }
             if (showCopiedChip) {
@@ -4802,6 +5061,7 @@ class MainActivity : ComponentActivity() {
     private var recentsList by mutableStateOf<List<RecentCall>>(emptyList())
     private var contactsList by mutableStateOf<List<Contact>>(emptyList())
     private var voicePersona by mutableStateOf("Breeze")
+    private var themeMode by mutableStateOf("system")
     private var voiceState by mutableStateOf(VoiceUiState())
     private var autoCallRecordEnabled by mutableStateOf(false)
     private var savedRecordings by mutableStateOf<List<CallRecordingFile>>(emptyList())
@@ -4908,8 +5168,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handleDialIntent(intent)
-        voicePersona = getSharedPreferences("idialer_prefs", MODE_PRIVATE)
-            .getString("voice_persona", "Breeze") ?: "Breeze"
+        val prefs = getSharedPreferences("idialer_prefs", MODE_PRIVATE)
+        voicePersona = prefs.getString("voice_persona", "Breeze") ?: "Breeze"
+        themeMode = prefs.getString("theme_mode", "system") ?: "system"
         autoCallRecordEnabled = CallHolder.isAutoRecordEnabled(this)
         initTextToSpeech()
 
@@ -4930,7 +5191,13 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            IDialerTheme {
+            val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
+            val resolvedDark = when (themeMode) {
+                "dark" -> true
+                "light" -> false
+                else -> systemDark
+            }
+            IDialerTheme(darkTheme = resolvedDark) {
                 LaunchedEffect(hasAllPermissions, refreshTick) {
                     if (hasAllPermissions) {
                         recentsList = withContext(Dispatchers.IO) { loadRecentCalls(this@MainActivity) }
@@ -4944,6 +5211,9 @@ class MainActivity : ComponentActivity() {
                 IDialerApp(
                     hasPermissions = hasAllPermissions,
                     isDefaultDialer = isDefaultDialer,
+                    darkTheme = resolvedDark,
+                    themeMode = themeMode,
+                    onSelectThemeMode = { mode -> updateThemeMode(mode) },
                     selectedTab = selectedTab,
                     onSelectTab = { navigateToTab(it) },
                     onStepBackTab = { stepBackTab() },
@@ -4979,6 +5249,10 @@ class MainActivity : ComponentActivity() {
                     onSaveContact = { number -> openAddContactIntent(number) },
                     onReturnToCall = { openInCallScreen() },
                     updateState = updateState,
+                    onCheckForUpdates = {
+                        Toast.makeText(this@MainActivity, "Checking for updates\\u2026", Toast.LENGTH_SHORT).show()
+                        checkRemoteUpdateInBackground(force = true)
+                    },
                     onInstallUpdate = { startRemoteUpdateDownload() },
                     onDismissUpdate = {
                         val code = updateState.available?.versionCode
@@ -4994,6 +5268,16 @@ class MainActivity : ComponentActivity() {
         }
 
         checkRemoteUpdateInBackground(force = true)
+    }
+
+    private fun updateThemeMode(mode: String) {
+        themeMode = mode
+        try {
+            getSharedPreferences("idialer_prefs", MODE_PRIVATE)
+                .edit()
+                .putString("theme_mode", mode)
+                .apply()
+        } catch (_: Exception) {}
     }
 
     private fun toggleAutoCallRecord(enabled: Boolean) {

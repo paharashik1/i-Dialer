@@ -759,6 +759,7 @@ export default function App() {
               onNumberChange={setDialNumber}
               onCall={(num, name) => handleCall(num, name, false)}
               onSaveTypedNumber={handleSaveTypedNumber}
+              onOpenSettings={() => setSettingsOpen(true)}
             />
           )}
 
@@ -833,6 +834,7 @@ export default function App() {
                 onNumberChange={setDialNumber}
                 onCall={(num, name) => handleCall(num, name, false)}
                 onSaveTypedNumber={handleSaveTypedNumber}
+                onOpenSettings={() => setSettingsOpen(true)}
               />
             </div>
 
