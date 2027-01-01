@@ -1823,7 +1823,7 @@ object CallHolder {
                             out.write(byteBuf, 0, readCount * 2)
                             dataBytes += (readCount * 2).toLong()
 
-                            if (framePeak >= 12) {
+                            if (framePeak >= 4) {
                                 if (!localHasSignal) {
                                     localHasSignal = true
                                     hasSignal = true
@@ -1841,16 +1841,18 @@ object CallHolder {
                                         break
                                     } else {
                                         triedAllSources = true
+                                        val nextMsg = if (isSpeakerOn) "OS blocked call audio" else "No audio — try Speaker"
                                         mainHandler.post {
-                                            if (activeRecordingJob === job && !job.stopRequested) {
-                                                recordingError = "No audio — try Speaker"
+                                            if (activeRecordingJob === job && !job.stopRequested && recordingError != nextMsg) {
+                                                recordingError = nextMsg
                                             }
                                         }
                                     }
                                 } else if (triedAllSources && elapsed >= 1600L) {
+                                    val nextMsg = if (isSpeakerOn) "OS blocked call audio" else "No audio — try Speaker"
                                     mainHandler.post {
-                                        if (activeRecordingJob === job && !job.stopRequested) {
-                                            recordingError = "No audio — try Speaker"
+                                        if (activeRecordingJob === job && !job.stopRequested && recordingError != nextMsg) {
+                                            recordingError = nextMsg
                                         }
                                     }
                                 }
@@ -1879,6 +1881,11 @@ object CallHolder {
                 }
                 if (reopenForSpeaker) {
                     try { if (job.outFile.exists()) job.outFile.delete() } catch (_: Exception) {}
+                    mainHandler.post {
+                        if (activeRecordingJob === job) {
+                            recordingError = null
+                        }
+                    }
                     try { Thread.sleep(220L) } catch (_: InterruptedException) {}
                     // Re-probe VOICE_RECOGNITION / CAMCORDER / MIC cleanly on the new Speaker route
                     sourceIdx = minOf(2, sources.lastIndex)
