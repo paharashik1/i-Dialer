@@ -215,10 +215,10 @@ export function RecentsTab({
         <div className="flex flex-1 flex-col items-center justify-center px-4 pb-20 text-center">
           <div className="w-full max-w-sm rounded-2xl bg-white p-5 dark:bg-[#1C1C1E]">
             <p className="text-base font-semibold text-black dark:text-white">
-              {filter === 'missed' ? 'Koi missed call nahi hai' : 'Abhi koi recent call nahi hai'}
+              {filter === 'missed' ? 'No missed calls' : 'No recent calls yet'}
             </p>
             <p className="mt-1.5 text-xs leading-relaxed text-[#8E8E93]">
-              Is app se jo calls aap karoge wo yahan save hoti jayengi. Browser security ki wajah se Android ka system call log sirf Native Android APK padh sakta hai.
+              Calls made in this app are saved here. Due to browser restrictions, only the native Android APK can read your system call log.
             </p>
             <button
               type="button"
@@ -768,10 +768,10 @@ export function ContactsTab({
           <div className="flex h-full flex-col items-center justify-center px-2 pb-12 text-center">
             <div className="w-full max-w-sm rounded-2xl bg-white p-5 dark:bg-[#1C1C1E]">
               <p className="text-base font-semibold text-black dark:text-white">
-                Apne Phone ke Contacts Import Karo
+                Import Your Phone Contacts
               </p>
               <p className="mt-1.5 text-xs leading-relaxed text-[#8E8E93]">
-                Browser apps aapke phone contacts ko bina permission ke auto-read nahi kar sakte. Ek tap me apne asli contacts yahan laao:
+                Browser apps cannot read contacts automatically without permission. Bring in your contacts in one tap:
               </p>
               <div className="mt-4 flex flex-col gap-2.5">
                 {canPickFromPhone && (
@@ -781,7 +781,7 @@ export function ContactsTab({
                     className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#34C759] py-2.5 text-sm font-semibold text-white hover:opacity-90"
                   >
                     <UserPlus className="h-4 w-4" />
-                    Phone se Contacts Chuno
+                    Choose from Phone Contacts
                   </button>
                 )}
                 <button
@@ -790,7 +790,7 @@ export function ContactsTab({
                   className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#0A84FF] py-2.5 text-sm font-semibold text-white hover:opacity-90"
                 >
                   <FileUp className="h-4 w-4" />
-                  Google / Phone .vcf File Import Karo
+                  Import .vcf Contact File
                 </button>
                 <button
                   type="button"
@@ -798,7 +798,7 @@ export function ContactsTab({
                   className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#F2F2F7] py-2.5 text-sm font-medium text-black hover:bg-[#E5E5EA] dark:bg-[#2C2C2E] dark:text-white"
                 >
                   <Plus className="h-4 w-4" />
-                  Naya Contact Add Karo
+                  Add New Contact
                 </button>
               </div>
             </div>
@@ -846,7 +846,7 @@ export function ContactsTab({
 
             {grouped.length === 0 ? (
               <div className="flex h-40 items-center justify-center text-sm text-[#8E8E93]">
-                Koi contact nahi mila
+                No contacts found
               </div>
             ) : (
               <div className="space-y-4">

@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   ChevronDown,
+  Disc,
   GitMerge,
   Grid3x3,
   MicOff,
@@ -13,6 +14,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
+import type { CallRecordingItem } from '../callRecordings';
 import { playDtmfTone, playRingPulse } from '../dtmfAudio';
 import type { Contact } from '../voiceCommand';
 
@@ -61,6 +63,8 @@ interface CallLeg {
 interface InCallOverlayProps {
   session: ActiveCallSession;
   contacts: Contact[];
+  autoRecordEnabled?: boolean;
+  onSaveRecording?: (item: CallRecordingItem) => void;
   onAccept: () => void;
   onDecline: () => void;
   onEndCall: () => void;
@@ -71,6 +75,8 @@ const IN_CALL_DIGITS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '0', '
 export function InCallOverlay({
   session,
   contacts,
+  autoRecordEnabled = false,
+  onSaveRecording,
   onAccept,
   onDecline,
   onEndCall,
@@ -80,6 +86,16 @@ export function InCallOverlay({
   const [isOnHold, setIsOnHold] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [isMinimized, setIsMinimized] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordError, setRecordError] = useState<string | null>(null);
+
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const recordStartedAtRef = useRef<number>(0);
+  const autoRecordTriggeredRef = useRef(false);
+  const onSaveRecordingRef = useRef(onSaveRecording);
+  onSaveRecordingRef.current = onSaveRecording;
 
   // Conference / 2nd call state
   const [secondaryCall, setSecondaryCall] = useState<CallLeg | null>(null);
@@ -125,6 +141,99 @@ export function InCallOverlay({
     const id = window.setInterval(update, 1000);
     return () => window.clearInterval(id);
   }, [session.status, session.connectedAt]);
+
+  const stopRecordingAndSave = () => {
+    const recorder = mediaRecorderRef.current;
+    mediaRecorderRef.current = null;
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        // Ignore stop errors
+      }
+    } else if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      mediaStreamRef.current = null;
+    }
+    setIsRecording(false);
+  };
+
+  const startRecording = async () => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') return;
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      setRecordError('Recording is not supported in this browser.');
+      return;
+    }
+    try {
+      setRecordError(null);
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      chunksRef.current = [];
+
+      const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/mp4')
+          ? 'audio/mp4'
+          : '';
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+
+      const startedAt = Date.now();
+      recordStartedAtRef.current = startedAt;
+      const savedName = primaryDisplay;
+      const savedNumber = primaryNumber;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        const mimeType = recorder.mimeType || preferredMime || 'audio/webm';
+        const blob = new Blob(chunksRef.current, { type: mimeType });
+        chunksRef.current = [];
+        stream.getTracks().forEach((t) => t.stop());
+        if (mediaStreamRef.current === stream) mediaStreamRef.current = null;
+        if (blob.size > 0 && onSaveRecordingRef.current) {
+          onSaveRecordingRef.current({
+            id: `rec_${startedAt}`,
+            name: savedName,
+            number: savedNumber,
+            createdAt: startedAt,
+            durationSec: Math.max(1, Math.round((Date.now() - startedAt) / 1000)),
+            sizeBytes: blob.size,
+            mimeType,
+            blob,
+          });
+        }
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start(1000);
+      setIsRecording(true);
+    } catch {
+      setRecordError('Allow microphone permission to record.');
+      setIsRecording(false);
+    }
+  };
+
+  // Auto-start recording when call connects if optional Auto Call Record is enabled
+  useEffect(() => {
+    if (session.status === 'active' && autoRecordEnabled && !autoRecordTriggeredRef.current) {
+      autoRecordTriggeredRef.current = true;
+      void startRecording();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.status, autoRecordEnabled]);
+
+  useEffect(() => {
+    return () => {
+      stopRecordingAndSave();
+    };
+  }, []);
 
   const mins = Math.floor(elapsedSec / 60);
   const secs = String(elapsedSec % 60).padStart(2, '0');
@@ -185,6 +294,7 @@ export function InCallOverlay({
       setIsOnHold(false);
       return;
     }
+    stopRecordingAndSave();
     onEndCall();
   };
 
@@ -262,6 +372,31 @@ export function InCallOverlay({
       >
         <ChevronDown className="h-5 w-5" />
       </button>
+
+      {/* Optional live REC indicator / manual toggle */}
+      {session.status === 'active' && (
+        <button
+          type="button"
+          onClick={() => {
+            if (isRecording) stopRecordingAndSave();
+            else void startRecording();
+          }}
+          aria-label={isRecording ? 'Stop call recording' : 'Start call recording'}
+          className={`absolute top-4 right-4 flex h-10 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold backdrop-blur-md transition-colors active:scale-95 ${
+            isRecording
+              ? 'bg-[#FF3B30]/90 text-white shadow-[0_0_16px_rgba(255,59,48,0.5)]'
+              : 'bg-white/12 text-white/90 hover:bg-white/20'
+          }`}
+        >
+          <Disc className={`h-3.5 w-3.5 ${isRecording ? 'animate-pulse' : ''}`} />
+          {isRecording ? 'REC' : 'Record'}
+        </button>
+      )}
+      {recordError && (
+        <p className="absolute top-16 right-4 max-w-[220px] rounded-xl bg-black/70 px-3 py-1.5 text-right text-[11px] text-amber-300 backdrop-blur-md">
+          {recordError}
+        </p>
+      )}
 
       {/* Caller name & status */}
       <div className="mt-5 flex w-full max-w-sm flex-col items-center text-center">
@@ -516,7 +651,7 @@ export function InCallOverlay({
                 <div className="flex-1 overflow-y-auto">
                   {filteredContacts.length === 0 ? (
                     <p className="py-8 text-center text-xs text-[#AEAEB2]">
-                      Koi contact nahi mila — Dial Number tab se number dial karo.
+                      No matching contacts found — use the Dial Number tab.
                     </p>
                   ) : (
                     filteredContacts.map((c) => (

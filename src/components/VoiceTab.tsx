@@ -604,7 +604,7 @@ export function VoiceOverlay({
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
       setStage('idle');
-      setStatusNote('Is browser me mic voice API nahi hai — neeche naam ya number likho.');
+      setStatusNote('Voice API is unavailable in this browser — type a name or number below.');
       return;
     }
 
@@ -646,11 +646,11 @@ export function VoiceOverlay({
         stopRecognitionOnly();
         setStage('idle');
         if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
-          setStatusNote('Microphone permission allow karo, ya neeche type karo.');
+          setStatusNote('Allow microphone permission, or type below.');
         } else if (ev.error === 'no-speech') {
-          setStatusNote('Kuch sunai nahi diya — orb par tap karke dobara bolo.');
+          setStatusNote("Didn't hear anything — tap the orb and try again.");
         } else {
-          setStatusNote('Voice sunne me dikkat aayi — orb par tap karo.');
+          setStatusNote('Could not capture voice — tap the orb to retry.');
         }
       };
 
@@ -674,7 +674,7 @@ export function VoiceOverlay({
       rec.start();
     } catch {
       setStage('idle');
-      setStatusNote('Mic start nahi ho paaya — orb tap karo ya neeche likho.');
+      setStatusNote('Could not start microphone — tap the orb or type below.');
     }
   };
 
@@ -686,7 +686,7 @@ export function VoiceOverlay({
     if (!Ctor) {
       if (!isTtsSpeakingRef.current) {
         setStage('idle');
-        setStatusNote('Is browser me mic voice API nahi hai — neeche naam likh kar confirm karo.');
+        setStatusNote('Voice API is unavailable in this browser — type a name below to confirm.');
       }
       return;
     }
@@ -762,7 +762,7 @@ export function VoiceOverlay({
           if (confirmRetryRef.current < 1) {
             confirmRetryRef.current += 1;
             setStatusNote(
-              `Samajh nahi aaya ("${outcome.heardEnglish || 'nothing'}"). Kisko call karna hai? Naam bolo…`
+              `Didn't catch that ("${outcome.heardEnglish || 'nothing'}"). Who would you like to call?`
             );
           }
         }
@@ -791,7 +791,7 @@ export function VoiceOverlay({
         stopRecognitionOnly();
         if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
           if (!isTtsSpeakingRef.current) setStage('idle');
-          setStatusNote('Microphone permission allow karo, ya contact par tap karo.');
+          setStatusNote('Allow microphone permission, or tap a contact.');
           return;
         }
         if (
@@ -807,7 +807,7 @@ export function VoiceOverlay({
           }, 260);
         } else if (!isTtsSpeakingRef.current) {
           setStage('idle');
-          setStatusNote('Orb par tap karke naam bolo ya contact par tap karo.');
+          setStatusNote('Tap the orb to say a name, or tap a contact.');
         }
       };
 
@@ -883,7 +883,7 @@ export function VoiceOverlay({
       ];
       speakChunksWithBackgroundListening(
         chunks,
-        `${parsed.number} — Kya is number par call karna hai?`,
+        `${parsed.number} — Should I dial this number?`,
         expectedSession
       );
       return;
@@ -897,7 +897,7 @@ export function VoiceOverlay({
       ];
       speakChunksWithBackgroundListening(
         chunks,
-        `I found ${targetName} — Kya inhe call karoon?`,
+        `I found ${targetName} — Should I call them?`,
         expectedSession
       );
       return;
@@ -919,7 +919,7 @@ export function VoiceOverlay({
     ];
     speakChunksWithBackgroundListening(
       chunks,
-      `${nameList.join(', ')} — Aap kisko call karna chahte hain?`,
+      `${nameList.join(', ')} — Who would you like to call?`,
       expectedSession
     );
   };
@@ -952,7 +952,7 @@ export function VoiceOverlay({
 
     setStage('idle');
     setStatusNote(
-      `Samajh nahi aaya ("${outcome.heardEnglish || 'nothing'}"). Contact ka naam ya number (1, 2…) bolo.`
+      `Didn't catch that ("${outcome.heardEnglish || 'nothing'}"). Say a contact name or number (1, 2…).`
     );
   };
 

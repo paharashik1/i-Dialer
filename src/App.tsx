@@ -9,6 +9,12 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { downloadAndroidProjectZip } from './androidProject';
+import {
+  deleteCallRecording,
+  loadCallRecordings,
+  saveCallRecording,
+  type CallRecordingItem,
+} from './callRecordings';
 import { AndroidCodeModal } from './components/AndroidCodeModal';
 import { ContactSheet } from './components/ContactSheet';
 import {
@@ -46,6 +52,7 @@ const CONTACTS_STORAGE_KEY = 'idialer_contacts_v3';
 const RECENTS_STORAGE_KEY = 'idialer_recents_v3';
 const THEME_STORAGE_KEY = 'idialer_theme_mode_v2';
 const CALL_MODE_STORAGE_KEY = 'idialer_call_mode_v1';
+const AUTO_RECORD_STORAGE_KEY = 'idialer_auto_record_v1';
 
 export default function App() {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
@@ -77,6 +84,16 @@ export default function App() {
     }
     return 'real_tel';
   });
+
+  const [autoCallRecord, setAutoCallRecord] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(AUTO_RECORD_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const [recordings, setRecordings] = useState<CallRecordingItem[]>([]);
 
   const [contacts, setContacts] = useState<Contact[]>(() => {
     try {
@@ -183,6 +200,18 @@ export default function App() {
 
   useEffect(() => {
     try {
+      localStorage.setItem(AUTO_RECORD_STORAGE_KEY, String(autoCallRecord));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [autoCallRecord]);
+
+  useEffect(() => {
+    void loadCallRecordings().then(setRecordings);
+  }, []);
+
+  useEffect(() => {
+    try {
       localStorage.setItem(CONTACTS_STORAGE_KEY, JSON.stringify(contacts));
     } catch {
       // Ignore storage errors
@@ -245,7 +274,7 @@ export default function App() {
   // Auto-detect recently copied phone number whenever user focuses/opens the dialer
   const checkClipboardForPhoneNumber = async (silent: boolean) => {
     if (typeof navigator === 'undefined' || !navigator.clipboard?.readText) {
-      if (!silent) showToast('Is browser me clipboard paste support nahi hai');
+      if (!silent) showToast('Clipboard paste is not supported in this browser');
       return;
     }
     try {
@@ -256,17 +285,17 @@ export default function App() {
           dismissedCopiedRef.current = extracted;
           setCopiedNumber(null);
           setDialNumber(extracted);
-          showToast('Number paste ho gaya');
+          showToast('Number pasted');
         } else if (extracted !== dismissedCopiedRef.current) {
           setCopiedNumber(extracted);
         }
       } else if (!silent) {
-        showToast('Clipboard me koi phone number nahi mila');
+        showToast('No phone number found in clipboard');
       } else {
         setCopiedNumber(null);
       }
     } catch {
-      if (!silent) showToast('Clipboard permission allow karo ya Ctrl+V dabao');
+      if (!silent) showToast('Allow clipboard access or press Ctrl+V');
     }
   };
 
@@ -507,10 +536,10 @@ export default function App() {
       const picked = await pickContactsFromDevice();
       if (picked.length > 0) {
         const added = handleImportContacts(picked);
-        showToast(`${added} phone contacts import ho gaye`);
+        showToast(`Imported ${added} phone contact(s)`);
       }
     } catch {
-      showToast('Phone picker available nahi hai — .vcf file import try karo');
+      showToast('Phone picker is unavailable — try importing a .vcf file');
     }
   };
 
@@ -521,13 +550,13 @@ export default function App() {
       const text = await file.text();
       const parsed = parseVCardFile(text);
       if (parsed.length === 0) {
-        showToast('Is .vcf file me koi contact nahi mila');
+        showToast('No contacts found in this .vcf file');
       } else {
         const added = handleImportContacts(parsed);
-        showToast(`${added} contacts import ho gaye`);
+        showToast(`Imported ${added} contact(s)`);
       }
     } catch {
-      showToast('.vcf file read nahi ho paayi');
+      showToast('Could not read the .vcf file');
     } finally {
       e.target.value = '';
     }
@@ -887,6 +916,21 @@ export default function App() {
         onChangeThemeMode={setThemeMode}
         callBehavior={callBehavior}
         onChangeCallBehavior={setCallBehavior}
+        autoCallRecord={autoCallRecord}
+        onChangeAutoCallRecord={(enabled) => {
+          setAutoCallRecord(enabled);
+          showToast(
+            enabled
+              ? 'Auto Call Record ON ho gaya'
+              : 'Auto Call Record OFF kar diya'
+          );
+        }}
+        recordings={recordings}
+        onDeleteRecording={(id) => {
+          setRecordings((prev) => prev.filter((r) => r.id !== id));
+          void deleteCallRecording(id);
+          showToast('Recording delete ho gayi');
+        }}
         contacts={contacts}
         onImportContacts={handleImportContacts}
         onClearRecents={() => setRecents([])}
@@ -915,6 +959,12 @@ export default function App() {
         <InCallOverlay
           session={callSession}
           contacts={contacts}
+          autoRecordEnabled={autoCallRecord}
+          onSaveRecording={(item) => {
+            setRecordings((prev) => [item, ...prev].slice(0, 50));
+            void saveCallRecording(item);
+            showToast('Call recording save ho gayi');
+          }}
           onAccept={() =>
             setCallSession((curr) =>
               curr ? { ...curr, status: 'active', connectedAt: Date.now() } : null

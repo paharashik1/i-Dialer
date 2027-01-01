@@ -1,11 +1,14 @@
 import { useRef, useState } from 'react';
 import {
   Code2,
+  Disc,
   Download,
   FileDown,
   FileUp,
   Moon,
+  Pause,
   Phone,
+  Play,
   Smartphone,
   Sun,
   Trash2,
@@ -13,6 +16,16 @@ import {
   X,
 } from 'lucide-react';
 import { downloadAndroidProjectZip } from '../androidProject';
+import {
+  buildRecordingFileName,
+  CALL_RECORD_FOLDER_NAME,
+  formatFileSize,
+  formatRecordingDuration,
+  pickRecordingsFolder,
+  supportsDirectorySave,
+  writeRecordingToFolder,
+  type CallRecordingItem,
+} from '../callRecordings';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import {
   exportContactsToVCard,
@@ -32,6 +45,10 @@ interface SettingsSheetProps {
   onChangeThemeMode: (mode: ThemeMode) => void;
   callBehavior: CallBehavior;
   onChangeCallBehavior: (mode: CallBehavior) => void;
+  autoCallRecord: boolean;
+  onChangeAutoCallRecord: (enabled: boolean) => void;
+  recordings: CallRecordingItem[];
+  onDeleteRecording: (id: string) => void;
   contacts: Contact[];
   onImportContacts: (items: Array<{ name: string; number: string; label?: string }>) => number;
   onClearRecents: () => void;
@@ -46,6 +63,10 @@ export function SettingsSheet({
   onChangeThemeMode,
   callBehavior,
   onChangeCallBehavior,
+  autoCallRecord,
+  onChangeAutoCallRecord,
+  recordings,
+  onDeleteRecording,
   contacts,
   onImportContacts,
   onClearRecents,
@@ -53,11 +74,80 @@ export function SettingsSheet({
   onSimulateIncomingCall,
 }: SettingsSheetProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [playingId, setPlayingId] = useState<string | null>(null);
+  const [selectedFolderName, setSelectedFolderName] = useState<string | null>(null);
 
   if (!open) return null;
+
+  const stopAudioPlayback = () => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
+    setPlayingId(null);
+  };
+
+  const handleTogglePlay = (item: CallRecordingItem) => {
+    if (playingId === item.id) {
+      stopAudioPlayback();
+      return;
+    }
+    stopAudioPlayback();
+    const url = URL.createObjectURL(item.blob);
+    audioUrlRef.current = url;
+    const audio = new Audio(url);
+    audioRef.current = audio;
+    setPlayingId(item.id);
+    audio.onended = () => stopAudioPlayback();
+    audio.onerror = () => stopAudioPlayback();
+    void audio.play().catch(() => stopAudioPlayback());
+  };
+
+  const handleDownloadRecording = (item: CallRecordingItem) => {
+    const url = URL.createObjectURL(item.blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `i-dialer-record_${buildRecordingFileName(item)}`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleChooseFolderAndExport = async () => {
+    try {
+      const folder = await pickRecordingsFolder();
+      if (!folder) {
+        setStatusMessage('Folder saving is not supported in this browser. Use Download instead.');
+        return;
+      }
+      setSelectedFolderName(folder.name);
+      if (recordings.length > 0) {
+        for (const rec of recordings) {
+          await writeRecordingToFolder(folder, rec);
+        }
+        setStatusMessage(`Saved ${recordings.length} recording(s) to the "${CALL_RECORD_FOLDER_NAME}" folder.`);
+      } else {
+        setStatusMessage(`Folder "${CALL_RECORD_FOLDER_NAME}" is ready for new recordings.`);
+      }
+    } catch {
+      setStatusMessage('Folder selection was cancelled.');
+    }
+  };
+
+  const handleCloseSheet = () => {
+    stopAudioPlayback();
+    onClose();
+  };
 
   const canPickDeviceContacts = supportsDeviceContactPicker();
 
@@ -68,13 +158,13 @@ export function SettingsSheet({
       const text = await file.text();
       const parsed = parseVCardFile(text);
       if (parsed.length === 0) {
-        setStatusMessage('Is file me koi valid contact nahi mila.');
+        setStatusMessage('No valid contacts were found in this file.');
       } else {
         const added = onImportContacts(parsed);
-        setStatusMessage(`${added} naye contacts import ho gaye.`);
+        setStatusMessage(`Imported ${added} new contact(s).`);
       }
     } catch {
-      setStatusMessage('vCard file padhne me dikkat aayi.');
+      setStatusMessage('Could not read the vCard file.');
     } finally {
       e.target.value = '';
     }
@@ -85,10 +175,10 @@ export function SettingsSheet({
       const picked = await pickContactsFromDevice();
       if (picked.length > 0) {
         const added = onImportContacts(picked);
-        setStatusMessage(`${added} contacts phone se add ho gaye.`);
+        setStatusMessage(`Added ${added} contact(s) from your phone.`);
       }
     } catch {
-      setStatusMessage('Phone contact picker cancel hua ya unavailable hai.');
+      setStatusMessage('Phone contact picker was cancelled or unavailable.');
     }
   };
 
@@ -98,7 +188,7 @@ export function SettingsSheet({
       role="dialog"
       aria-modal="true"
       aria-label="Settings"
-      onClick={onClose}
+      onClick={handleCloseSheet}
     >
       <div
         className="max-h-[86vh] w-full max-w-md overflow-y-auto rounded-t-3xl bg-[#F2F2F7] pb-6 text-black shadow-2xl sm:rounded-3xl dark:bg-[#1C1C1E] dark:text-white"
@@ -108,7 +198,7 @@ export function SettingsSheet({
           <h2 className="text-xl font-bold">Settings</h2>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCloseSheet}
             aria-label="Close settings"
             className="flex h-9 w-9 items-center justify-center rounded-full bg-black/5 text-[#636366] hover:bg-black/10 dark:bg-white/10 dark:text-[#AEAEB2]"
           >
@@ -130,7 +220,7 @@ export function SettingsSheet({
                 <div className="min-w-0">
                   <p className="text-sm font-semibold">Install iDialer on Home Screen</p>
                   <p className="mt-0.5 text-xs text-[#8E8E93]">
-                    Full-screen phone app ki tarah offline chalega
+                    Works offline like a full-screen phone app
                   </p>
                 </div>
                 {isInstallable ? (
@@ -154,8 +244,8 @@ export function SettingsSheet({
               </div>
               {showIOSGuide && (
                 <p className="mt-3 border-t border-black/10 pt-3 text-xs leading-relaxed text-[#636366] dark:border-white/10 dark:text-[#AEAEB2]">
-                  1. Safari me neeche <strong>Share</strong> icon tap karo.<br />
-                  2. <strong>Add to Home Screen</strong> select karo aur <strong>Add</strong> dabao.
+                  1. Tap the <strong>Share</strong> icon in Safari below.<br />
+                  2. Select <strong>Add to Home Screen</strong>, then tap <strong>Add</strong>.
                 </p>
               )}
             </div>
@@ -192,8 +282,8 @@ export function SettingsSheet({
             </div>
             <p className="mt-1.5 px-1 text-[11px] text-[#8E8E93]">
               {callBehavior === 'real_tel'
-                ? 'Call tap karne par phone ka asli dialer/SIM call open hoga aur Recents me save hoga.'
-                : 'In-app iPhone-style call screen khulegi (desktop ya bina SIM preview ke liye).'}
+                ? 'Opens your phone’s native SIM dialer and logs the call in Recents.'
+                : 'Opens the in-app call screen (ideal for desktop or preview without a SIM).'}
             </p>
             <button
               type="button"
@@ -206,6 +296,128 @@ export function SettingsSheet({
               <Phone className="h-3.5 w-3.5" />
               Test Incoming Call
             </button>
+          </div>
+
+          {/* Optional Auto Call Recording */}
+          <div>
+            <p className="mb-2 px-1 text-xs font-semibold text-[#8E8E93]">
+              Call Recording (Optional)
+            </p>
+            <div className="overflow-hidden rounded-2xl bg-white dark:bg-[#2C2C2E]">
+              <div className="flex items-center justify-between gap-3 px-4 py-3.5">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${
+                      autoCallRecord
+                        ? 'bg-[#FF3B30]/15 text-[#FF3B30]'
+                        : 'bg-[#8E8E93]/15 text-[#8E8E93]'
+                    }`}
+                  >
+                    <Disc className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold">Auto Call Record</p>
+                    <p className="truncate text-[11px] text-[#8E8E93]">
+                      {autoCallRecord
+                        ? 'Records automatically when a call connects'
+                        : 'Off by default — enable anytime'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoCallRecord}
+                  aria-label="Toggle automatic call recording"
+                  onClick={() => onChangeAutoCallRecord(!autoCallRecord)}
+                  className={`relative h-7 w-12 shrink-0 rounded-full transition-colors ${
+                    autoCallRecord ? 'bg-[#34C759]' : 'bg-[#D1D1D6] dark:bg-[#48484A]'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-0.5 left-0.5 h-6 w-6 rounded-full bg-white shadow-xs transition-transform ${
+                      autoCallRecord ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {recordings.length > 0 && (
+                <div className="border-t border-[#E5E5EA] dark:border-[#3A3A3C]">
+                  <p className="px-4 pt-2.5 pb-1 text-[11px] font-semibold text-[#8E8E93]">
+                    Saved Recordings ({recordings.length})
+                  </p>
+                  <div className="max-h-44 overflow-y-auto">
+                    {recordings.map((rec, idx) => (
+                      <div key={rec.id}>
+                        <div className="flex items-center gap-2.5 px-4 py-2.5">
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePlay(rec)}
+                            aria-label={playingId === rec.id ? 'Pause recording' : 'Play recording'}
+                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#0A84FF]/15 text-[#0A84FF]"
+                          >
+                            {playingId === rec.id ? (
+                              <Pause className="h-3.5 w-3.5" />
+                            ) : (
+                              <Play className="h-3.5 w-3.5 fill-current" />
+                            )}
+                          </button>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-semibold">
+                              {rec.name || rec.number}
+                            </p>
+                            <p className="font-mono text-[10px] tabular-nums text-[#8E8E93]">
+                              {formatRecordingDuration(rec.durationSec)} ·{' '}
+                              {formatFileSize(rec.sizeBytes)}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadRecording(rec)}
+                            aria-label="Download recording"
+                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#0A84FF] hover:bg-[#0A84FF]/10"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (playingId === rec.id) stopAudioPlayback();
+                              onDeleteRecording(rec.id);
+                            }}
+                            aria-label="Delete recording"
+                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#FF3B30] hover:bg-[#FF3B30]/10"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        {idx < recordings.length - 1 && (
+                          <div className="ml-14 h-px bg-[#E5E5EA] dark:bg-[#3A3A3C]" />
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {supportsDirectorySave() && (
+                <div className="border-t border-[#E5E5EA] px-4 py-2.5 dark:border-[#3A3A3C]">
+                  <button
+                    type="button"
+                    onClick={handleChooseFolderAndExport}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#0A84FF]/12 py-2 text-xs font-semibold text-[#0A84FF] hover:bg-[#0A84FF]/18"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    {selectedFolderName
+                      ? `Export to "${CALL_RECORD_FOLDER_NAME}"`
+                      : `Save to "${CALL_RECORD_FOLDER_NAME}" Folder`}
+                  </button>
+                </div>
+              )}
+            </div>
+            <p className="mt-1.5 px-1 text-[11px] text-[#8E8E93]">
+              Recordings are stored locally in the <strong>{CALL_RECORD_FOLDER_NAME}</strong> folder. On Android, toggle it anytime from <strong>Auto Rec</strong> in the Recents tab.
+            </p>
           </div>
 
           {/* Appearance (Day-Night follows mobile default by default) */}
@@ -250,7 +462,7 @@ export function SettingsSheet({
               </button>
             </div>
             <p className="mt-1.5 px-1 text-[11px] text-[#8E8E93]">
-              Auto mode me app mobile ke default Day/Night setting ke hisab se apne aap badlega.
+              In Auto mode, the app automatically follows your phone’s Light/Dark setting.
             </p>
           </div>
 
@@ -293,7 +505,7 @@ export function SettingsSheet({
                 type="button"
                 onClick={() => {
                   exportContactsToVCard(contacts);
-                  setStatusMessage(`${contacts.length} contacts .vcf file me export ho gaye.`);
+                  setStatusMessage(`Exported ${contacts.length} contact(s) to .vcf file.`);
                 }}
                 className="flex w-full items-center gap-3 px-4 py-3.5 text-left text-sm font-medium hover:bg-black/5 dark:hover:bg-white/5"
               >
@@ -306,7 +518,7 @@ export function SettingsSheet({
                 type="button"
                 onClick={() => {
                   onClearRecents();
-                  setStatusMessage('Recent call history clear ho gayi.');
+                  setStatusMessage('Recent call history cleared.');
                 }}
                 className="flex w-full items-center gap-3 px-4 py-3.5 text-left text-sm font-medium text-[#FF3B30] hover:bg-[#FF3B30]/10"
               >

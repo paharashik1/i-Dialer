@@ -603,13 +603,13 @@ fun lookupContactName(context: Context, number: String?): String {
 fun placeCall(context: Context, rawNumber: String) {
     val cleaned = rawNumber.trim()
     if (cleaned.isBlank()) {
-        Toast.makeText(context, "Number khali hai", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "Please enter a phone number", Toast.LENGTH_SHORT).show()
         return
     }
 
     val telecomManager = context.getSystemService(TelecomManager::class.java)
     if (telecomManager == null) {
-        Toast.makeText(context, "Calling service available nahi hai", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "Calling service is unavailable", Toast.LENGTH_SHORT).show()
         return
     }
 
@@ -617,9 +617,9 @@ fun placeCall(context: Context, rawNumber: String) {
         val uri = Uri.fromParts("tel", cleaned, null)
         telecomManager.placeCall(uri, Bundle())
     } catch (_: SecurityException) {
-        Toast.makeText(context, "Call permission nahi mili", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "Call permission is required", Toast.LENGTH_SHORT).show()
     } catch (_: Exception) {
-        Toast.makeText(context, "Call nahi lag paaya", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "Could not place the call", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -1211,15 +1211,21 @@ import android.app.PendingIntent
 import android.app.Person
 import android.app.Service
 import android.content.BroadcastReceiver
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
+import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.telecom.Call
 import android.telecom.CallAudioState
 import android.telecom.InCallService
@@ -1229,8 +1235,197 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import java.io.File
+import java.io.FileInputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.random.Random
+
+const val CALL_RECORD_FOLDER_NAME = "i-dialer record"
+private const val PREF_AUTO_CALL_RECORD = "auto_call_record"
+
+data class CallRecordingFile(
+    val id: String,
+    val name: String,
+    val number: String,
+    val dateMillis: Long,
+    val sizeBytes: Long,
+    val uri: Uri? = null,
+    val file: File? = null
+)
+
+fun getCallRecordingsDisplayPath(): String =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        "Recordings / \$CALL_RECORD_FOLDER_NAME"
+    } else {
+        "Music / \$CALL_RECORD_FOLDER_NAME"
+    }
+
+fun getCallRecordingsDir(context: Context): File {
+    val base = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir
+    val dir = File(base, CALL_RECORD_FOLDER_NAME)
+    if (!dir.exists()) {
+        try { dir.mkdirs() } catch (_: Exception) {}
+    }
+    return dir
+}
+
+private fun getTempRecordingsDir(context: Context): File {
+    val dir = File(context.cacheDir, "idialer_rec_tmp")
+    if (!dir.exists()) {
+        try { dir.mkdirs() } catch (_: Exception) {}
+    }
+    return dir
+}
+
+private fun parseRecordingNumber(fileName: String): String {
+    val rawBase = fileName.substringBeforeLast(".").removePrefix("call_")
+    val numPart = rawBase.substringBeforeLast("_").substringBeforeLast("_")
+        .ifBlank { "Call" }
+        .replace("_", "+")
+    return if (numPart == "unknown") "Unknown Caller" else numPart
+}
+
+private fun publishRecordingToPublicFolder(context: Context, tempFile: File, displayName: String): Boolean {
+    if (!tempFile.exists() || tempFile.length() < 128L) {
+        try { tempFile.delete() } catch (_: Exception) {}
+        return false
+    }
+
+    val relativeBase = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        Environment.DIRECTORY_RECORDINGS
+    } else {
+        Environment.DIRECTORY_MUSIC
+    }
+    val relativePath = "\$relativeBase/\$CALL_RECORD_FOLDER_NAME"
+
+    var insertedUri: Uri? = null
+    try {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Audio.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4")
+            put(MediaStore.Audio.Media.RELATIVE_PATH, relativePath)
+            put(MediaStore.Audio.Media.IS_PENDING, 1)
+        }
+        val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        insertedUri = resolver.insert(collection, values)
+        if (insertedUri != null) {
+            resolver.openOutputStream(insertedUri)?.use { out ->
+                FileInputStream(tempFile).use { input ->
+                    input.copyTo(out)
+                }
+            } ?: throw IllegalStateException("Cannot open MediaStore output stream")
+
+            val doneValues = ContentValues().apply {
+                put(MediaStore.Audio.Media.IS_PENDING, 0)
+            }
+            resolver.update(insertedUri, doneValues, null, null)
+            try { tempFile.delete() } catch (_: Exception) {}
+            return true
+        }
+    } catch (_: Throwable) {
+        if (insertedUri != null) {
+            try { context.contentResolver.delete(insertedUri, null, null) } catch (_: Exception) {}
+        }
+    }
+
+    // Fallback to app-external "i-dialer record" directory if MediaStore fails
+    return try {
+        val fallbackFile = File(getCallRecordingsDir(context), displayName)
+        tempFile.copyTo(fallbackFile, overwrite = true)
+        try { tempFile.delete() } catch (_: Exception) {}
+        true
+    } catch (_: Throwable) {
+        try { tempFile.delete() } catch (_: Exception) {}
+        false
+    }
+}
+
+fun listSavedRecordings(context: Context): List<CallRecordingFile> {
+    val result = mutableListOf<CallRecordingFile>()
+    val seenNames = HashSet<String>()
+
+    // 1. Query public MediaStore entries inside "i-dialer record" folder
+    try {
+        val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val projection = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.DISPLAY_NAME,
+            MediaStore.Audio.Media.DATE_MODIFIED,
+            MediaStore.Audio.Media.SIZE,
+            MediaStore.Audio.Media.RELATIVE_PATH
+        )
+        val selection = "\${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
+        val selectionArgs = arrayOf("%\$CALL_RECORD_FOLDER_NAME%")
+        val sortOrder = "\${MediaStore.Audio.Media.DATE_MODIFIED} DESC"
+        context.contentResolver.query(collection, projection, selection, selectionArgs, sortOrder)?.use { cursor ->
+            val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+            val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
+            val modIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_MODIFIED)
+            val sizeIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(idIdx)
+                val name = cursor.getString(nameIdx).orEmpty()
+                val size = cursor.getLong(sizeIdx)
+                if (name.isBlank() || !name.endsWith(".m4a", ignoreCase = true) || size <= 0L) continue
+                val dateMillis = cursor.getLong(modIdx) * 1000L
+                val uri = ContentUris.withAppendedId(collection, id)
+                seenNames.add(name)
+                result.add(
+                    CallRecordingFile(
+                        id = uri.toString(),
+                        name = name,
+                        number = parseRecordingNumber(name),
+                        dateMillis = if (dateMillis > 0L) dateMillis else System.currentTimeMillis(),
+                        sizeBytes = size,
+                        uri = uri,
+                        file = null
+                    )
+                )
+            }
+        }
+    } catch (_: Throwable) {}
+
+    // 2. Also include any fallback files inside app-external "i-dialer record" folder
+    val dirsToScan = listOf(
+        getCallRecordingsDir(context),
+        File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir, "CallRecordings")
+    )
+    for (dir in dirsToScan) {
+        val files = try { dir.listFiles() } catch (_: Exception) { null } ?: continue
+        for (f in files) {
+            if (!f.isFile || !f.name.endsWith(".m4a", ignoreCase = true) || f.length() <= 0L) continue
+            if (!seenNames.add(f.name)) continue
+            result.add(
+                CallRecordingFile(
+                    id = f.absolutePath,
+                    name = f.name,
+                    number = parseRecordingNumber(f.name),
+                    dateMillis = f.lastModified(),
+                    sizeBytes = f.length(),
+                    uri = null,
+                    file = f
+                )
+            )
+        }
+    }
+
+    return result.sortedByDescending { it.dateMillis }
+}
+
+fun deleteCallRecordingEntry(context: Context, entry: CallRecordingFile) {
+    try {
+        if (entry.uri != null) {
+            context.contentResolver.delete(entry.uri, null, null)
+        }
+        if (entry.file != null && entry.file.exists()) {
+            entry.file.delete()
+        }
+    } catch (_: Throwable) {}
+}
 
 private const val CHANNEL_ONGOING_CALL = "idialer_ongoing_call"
 private const val CHANNEL_INCOMING_CALL = "idialer_incoming_call"
@@ -1269,16 +1464,33 @@ object CallHolder {
         private set
     var callPosterThemeIndex by mutableIntStateOf(0)
         private set
+    var isRecording by mutableStateOf(false)
+        private set
+    var recordingError by mutableStateOf<String?>(null)
+        private set
+    var recordingsTick by mutableIntStateOf(0)
+        private set
 
     private var serviceRef: CallService? = null
     private val connectTimes = mutableMapOf<Call, Long>()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var mediaRecorder: MediaRecorder? = null
+    private var currentRecordingFile: File? = null
+    private var currentRecordingDisplayName: String? = null
+    private var currentRecordingContext: Context? = null
+    private var activeRecordingCall: Call? = null
+    private var manualStopForCall: Call? = null
 
     private val callCallback = object : Call.Callback() {
         override fun onStateChanged(call: Call, state: Int) {
             if (state == Call.STATE_ACTIVE && !connectTimes.containsKey(call)) {
                 val t = call.details?.connectTimeMillis ?: 0L
                 connectTimes[call] = if (t > 0L) t else System.currentTimeMillis()
+            }
+            if (state == Call.STATE_ACTIVE) {
+                serviceRef?.let { svc -> maybeStartAutoRecording(svc, call) }
+            } else if (state == Call.STATE_DISCONNECTED && activeRecordingCall == call) {
+                stopRecording()
             }
             stateTick++
             serviceRef?.syncProximityAndNotification()
@@ -1341,11 +1553,16 @@ object CallHolder {
         if (wasEmpty) {
             // Har call par naya iPhone-style Contact Poster theme (back-to-back repeat nahi)
             callPosterThemeIndex = (callPosterThemeIndex + 1 + Random.nextInt(7)) % 8
+            recordingError = null
+            manualStopForCall = null
         }
         val state = readCallState(call)
         if (state == Call.STATE_ACTIVE && !connectTimes.containsKey(call)) {
             val t = call.details?.connectTimeMillis ?: 0L
             connectTimes[call] = if (t > 0L) t else System.currentTimeMillis()
+        }
+        if (state == Call.STATE_ACTIVE) {
+            maybeStartAutoRecording(service, call)
         }
         stateTick++
         service.syncProximityAndNotification()
@@ -1354,14 +1571,172 @@ object CallHolder {
     fun removeCall(call: Call) {
         try { call.unregisterCallback(callCallback) } catch (_: Exception) {}
         connectTimes.remove(call)
+        if (activeRecordingCall == call) {
+            stopRecording()
+        }
+        if (manualStopForCall == call) {
+            manualStopForCall = null
+        }
         calls = calls.filter { it != call }
         if (calls.isEmpty()) {
+            stopRecording()
+            manualStopForCall = null
+            recordingError = null
             isMuted = false
             isSpeakerOn = false
             audioRoute = CallAudioState.ROUTE_EARPIECE
         }
         stateTick++
         serviceRef?.syncProximityAndNotification()
+    }
+
+    fun isAutoRecordEnabled(context: Context): Boolean =
+        try {
+            context.getSharedPreferences("idialer_prefs", Context.MODE_PRIVATE)
+                .getBoolean(PREF_AUTO_CALL_RECORD, false)
+        } catch (_: Exception) {
+            false
+        }
+
+    fun setAutoRecordEnabled(context: Context, enabled: Boolean) {
+        try {
+            context.getSharedPreferences("idialer_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_AUTO_CALL_RECORD, enabled)
+                .apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun hasMicPermission(context: Context): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun maybeStartAutoRecording(context: Context, call: Call) {
+        if (isRecording) return
+        if (manualStopForCall == call) return
+        if (readCallState(call) != Call.STATE_ACTIVE) return
+        if (!isAutoRecordEnabled(context)) return
+        if (!hasMicPermission(context)) {
+            recordingError = "Allow mic permission"
+            return
+        }
+        startRecording(context, call)
+    }
+
+    fun toggleRecording() {
+        if (isRecording) {
+            manualStopForCall = activeRecordingCall ?: primaryCall
+            stopRecording()
+            return
+        }
+        val svc = serviceRef ?: return
+        val call = primaryCall ?: return
+        if (readCallState(call) != Call.STATE_ACTIVE) return
+        if (!hasMicPermission(svc)) {
+            recordingError = "Allow mic permission"
+            return
+        }
+        manualStopForCall = null
+        startRecording(svc, call)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun startRecording(context: Context, call: Call) {
+        stopRecording()
+        val appCtx = context.applicationContext
+        val tmpDir = getTempRecordingsDir(appCtx)
+        val rawNumber = call.details?.handle?.schemeSpecificPart.orEmpty().trim()
+        val safeNumber = rawNumber
+            .replace("+", "_")
+            .filter { it.isDigit() || it == '_' }
+            .take(18)
+            .ifBlank { "unknown" }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val displayName = "call_\${safeNumber}_\${stamp}.m4a"
+        val outFile = File(tmpDir, displayName)
+
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_CALL,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.MIC
+        )
+
+        var started = false
+        for (source in sources) {
+            var rec: MediaRecorder? = null
+            try {
+                rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    MediaRecorder(appCtx)
+                } else {
+                    MediaRecorder()
+                }
+                rec.setAudioSource(source)
+                rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                rec.setAudioSamplingRate(16000)
+                rec.setAudioEncodingBitRate(64000)
+                rec.setAudioChannels(1)
+                rec.setOutputFile(outFile.absolutePath)
+                rec.prepare()
+                rec.start()
+                mediaRecorder = rec
+                currentRecordingFile = outFile
+                currentRecordingDisplayName = displayName
+                currentRecordingContext = appCtx
+                activeRecordingCall = call
+                isRecording = true
+                recordingError = null
+                started = true
+                break
+            } catch (_: Throwable) {
+                try { rec?.release() } catch (_: Exception) {}
+                try { if (outFile.exists()) outFile.delete() } catch (_: Exception) {}
+            }
+        }
+        if (!started) {
+            isRecording = false
+            activeRecordingCall = null
+            currentRecordingFile = null
+            currentRecordingDisplayName = null
+            currentRecordingContext = null
+            recordingError = "Recorder blocked on device"
+        }
+    }
+
+    fun stopRecording() {
+        val rec = mediaRecorder
+        val file = currentRecordingFile
+        val displayName = currentRecordingDisplayName
+        val appCtx = currentRecordingContext ?: serviceRef?.applicationContext
+        mediaRecorder = null
+        currentRecordingFile = null
+        currentRecordingDisplayName = null
+        currentRecordingContext = null
+        activeRecordingCall = null
+        val wasRecording = isRecording
+        isRecording = false
+        if (rec != null) {
+            try { rec.stop() } catch (_: Throwable) {
+                try { if (file != null && file.exists() && file.length() == 0L) file.delete() } catch (_: Exception) {}
+            }
+            try { rec.reset() } catch (_: Throwable) {}
+            try { rec.release() } catch (_: Throwable) {}
+        }
+        if (file != null && displayName != null && appCtx != null) {
+            if (file.exists() && file.length() >= 128L) {
+                val fileToPublish = file
+                val nameToPublish = displayName
+                val ctxToPublish = appCtx
+                Thread {
+                    publishRecordingToPublicFolder(ctxToPublish, fileToPublish, nameToPublish)
+                    mainHandler.post { recordingsTick++ }
+                }.start()
+            } else {
+                try { if (file.exists()) file.delete() } catch (_: Exception) {}
+            }
+        }
+        if (wasRecording || rec != null) {
+            recordingsTick++
+        }
     }
 
     fun connectTimeFor(call: Call?): Long {
@@ -1485,6 +1860,7 @@ class CallService : InCallService() {
     }
 
     override fun onDestroy() {
+        CallHolder.stopRecording()
         releaseProximityWakeLock()
         cancelCallNotification()
         try { lookupExecutor.shutdownNow() } catch (_: Exception) {}
@@ -1976,6 +2352,51 @@ private fun InCallScreen(onFinish: () -> Unit) {
                 val stroke = size.width * 0.14f
                 drawLine(Color.White, Offset(size.width * 0.2f, size.height * 0.35f), Offset(size.width * 0.5f, size.height * 0.68f), stroke, StrokeCap.Round)
                 drawLine(Color.White, Offset(size.width * 0.5f, size.height * 0.68f), Offset(size.width * 0.8f, size.height * 0.35f), stroke, StrokeCap.Round)
+            }
+        }
+
+        // Top-right manual Record / REC toggle pill during active call
+        if (primaryState == Call.STATE_ACTIVE) {
+            val isRec = CallHolder.isRecording
+            val recErr = CallHolder.recordingError
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(end = 16.dp, top = 14.dp),
+                horizontalAlignment = Alignment.End
+            ) {
+                Surface(
+                    color = if (isRec) Color(0xFFFF3B30).copy(alpha = 0.28f) else Color.White.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { CallHolder.toggleRecording() }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Canvas(modifier = Modifier.size(8.dp)) {
+                            drawCircle(color = if (isRec) Color(0xFFFF453A) else Color.White.copy(alpha = 0.72f))
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isRec) "REC" else "Record",
+                            color = if (isRec) Color(0xFFFFD1CE) else Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                if (!recErr.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = recErr,
+                        color = Color(0xFFFFD60A),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
             }
         }
 
@@ -2496,6 +2917,7 @@ private fun SwapCanvasIcon(tint: Color, modifier: Modifier = Modifier) {
     content: `package com.pahar.iosdialer
 
 import android.app.Activity
+import android.media.MediaPlayer
 import android.telecom.Call
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -2525,6 +2947,8 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -2556,6 +2980,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
@@ -2638,7 +3066,12 @@ fun IDialerApp(
     onReturnToCall: () -> Unit,
     updateState: UpdateUiState,
     onInstallUpdate: () -> Unit,
-    onDismissUpdate: () -> Unit
+    onDismissUpdate: () -> Unit,
+    autoCallRecordEnabled: Boolean,
+    savedRecordings: List<CallRecordingFile>,
+    onToggleAutoCallRecord: (Boolean) -> Unit,
+    onDeleteRecording: (CallRecordingFile) -> Unit,
+    onRefreshRecordings: () -> Unit
 ) {
     val darkTheme = isSystemInDarkTheme()
     val bgColor = if (darkTheme) Color.Black else IosLightBg
@@ -2693,7 +3126,7 @@ fun IDialerApp(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text("Default Phone App set nahi hai", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                                Text("iDialer is not set as your Default Phone App", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
                                 TextButton(onClick = onRequestDefaultDialer) {
                                     Text("Set Default", color = Color.White, fontWeight = FontWeight.Bold)
                                 }
@@ -2706,7 +3139,12 @@ fun IDialerApp(
                                 recents = recents,
                                 contacts = contacts,
                                 onCallClick = onPlaceCall,
-                                onSaveContactClick = onSaveContact
+                                onSaveContactClick = onSaveContact,
+                                autoCallRecordEnabled = autoCallRecordEnabled,
+                                savedRecordings = savedRecordings,
+                                onToggleAutoCallRecord = onToggleAutoCallRecord,
+                                onDeleteRecording = onDeleteRecording,
+                                onRefreshRecordings = onRefreshRecordings
                             )
                             1 -> ContactsScreen(contacts = contacts, onCallClick = onPlaceCall)
                             else -> KeypadScreen(
@@ -2991,22 +3429,22 @@ private fun PermissionNeededScreen(
             Column(modifier = Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(Icons.Filled.Call, null, tint = IosBlue, modifier = Modifier.size(48.dp))
                 Spacer(modifier = Modifier.height(14.dp))
-                Text("Permission do", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = titleColor)
+                Text("Permissions Required", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = titleColor)
                 Spacer(modifier = Modifier.height(10.dp))
-                Text("Pehle iDialer ko Default Phone App set karo, phir Contacts aur Call Log allow karo. Agar 'denied access' aaye to App Info -> 3 dots -> Allow restricted settings ON karo.", fontSize = 14.sp, color = IosSecondaryText, textAlign = TextAlign.Center)
+                Text("First set iDialer as your Default Phone App, then allow Contacts and Call Log access. If you see 'restricted setting', open App Info -> 3 dots -> Allow restricted settings.", fontSize = 14.sp, color = IosSecondaryText, textAlign = TextAlign.Center)
                 Spacer(modifier = Modifier.height(20.dp))
                 if (!isDefaultDialer) {
                     Button(onClick = onRequestDefaultDialer, shape = RoundedCornerShape(12.dp), colors = ButtonDefaults.buttonColors(containerColor = IosGreen, contentColor = Color.White), modifier = Modifier.fillMaxWidth().height(48.dp)) {
-                        Text("1. Default Dialer Set Karo", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Text("1. Set as Default Dialer", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                     }
                     Spacer(modifier = Modifier.height(10.dp))
                 }
                 Button(onClick = onRequestPermissions, shape = RoundedCornerShape(12.dp), colors = ButtonDefaults.buttonColors(containerColor = IosBlue, contentColor = Color.White), modifier = Modifier.fillMaxWidth().height(48.dp)) {
-                    Text(if (isDefaultDialer) "Permission Allow Karo" else "2. Permission Allow Karo", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text(if (isDefaultDialer) "Allow Permissions" else "2. Allow Permissions", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 TextButton(onClick = onOpenAppSettings) {
-                    Text("App Info (Restricted Settings Kholo)", color = IosBlue, fontSize = 14.sp)
+                    Text("Open App Info (Restricted Settings)", color = IosBlue, fontSize = 14.sp)
                 }
             }
         }
@@ -3027,7 +3465,12 @@ private fun RecentsScreen(
     recents: List<RecentCall>,
     contacts: List<Contact>,
     onCallClick: (String) -> Unit,
-    onSaveContactClick: (String) -> Unit
+    onSaveContactClick: (String) -> Unit,
+    autoCallRecordEnabled: Boolean,
+    savedRecordings: List<CallRecordingFile>,
+    onToggleAutoCallRecord: (Boolean) -> Unit,
+    onDeleteRecording: (CallRecordingFile) -> Unit,
+    onRefreshRecordings: () -> Unit
 ) {
     val darkTheme = isSystemInDarkTheme()
     val cardColor = if (darkTheme) IosDarkCard else Color.White
@@ -3040,8 +3483,12 @@ private fun RecentsScreen(
 
     var showMissedOnly by remember { mutableStateOf(false) }
     var selectedGroupKey by remember { mutableStateOf<String?>(null) }
+    var showRecordingsSheet by remember { mutableStateOf(false) }
 
-    BackHandler(enabled = selectedGroupKey != null) {
+    BackHandler(enabled = showRecordingsSheet) {
+        showRecordingsSheet = false
+    }
+    BackHandler(enabled = !showRecordingsSheet && selectedGroupKey != null) {
         selectedGroupKey = null
     }
 
@@ -3107,7 +3554,7 @@ private fun RecentsScreen(
             Row(
                 modifier = Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Start
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Surface(color = filterTrackBg, shape = RoundedCornerShape(8.dp)) {
                     Row(modifier = Modifier.padding(2.dp)) {
@@ -3131,13 +3578,39 @@ private fun RecentsScreen(
                         }
                     }
                 }
+                Surface(
+                    color = if (autoCallRecordEnabled) IosRed.copy(alpha = 0.14f) else filterTrackBg,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            onRefreshRecordings()
+                            showRecordingsSheet = true
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Canvas(modifier = Modifier.size(7.dp)) {
+                            drawCircle(color = if (autoCallRecordEnabled) IosRed else IosSecondaryText)
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Auto Rec",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (autoCallRecordEnabled) IosRed else primaryText
+                        )
+                    }
+                }
             }
             Text("Recents", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = primaryText, modifier = Modifier.padding(top = 4.dp, bottom = 12.dp))
 
             if (mergedGroups.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        text = if (showMissedOnly) "Koi missed call nahi hai" else "Koi recent call nahi hai",
+                        text = if (showMissedOnly) "No missed calls" else "No recent calls",
                         color = IosSecondaryText,
                         fontSize = 16.sp
                     )
@@ -3357,6 +3830,231 @@ private fun RecentsScreen(
                 }
             }
         }
+        if (showRecordingsSheet) {
+            CallRecordingSheet(
+                autoCallRecordEnabled = autoCallRecordEnabled,
+                recordings = savedRecordings,
+                sheetBg = sheetBg,
+                innerCardBg = innerCardBg,
+                primaryText = primaryText,
+                dividerColor = dividerColor,
+                onToggleAutoRecord = onToggleAutoCallRecord,
+                onDeleteRecording = onDeleteRecording,
+                onClose = { showRecordingsSheet = false }
+            )
+        }
+    }
+}
+
+@Composable
+private fun CallRecordingSheet(
+    autoCallRecordEnabled: Boolean,
+    recordings: List<CallRecordingFile>,
+    sheetBg: Color,
+    innerCardBg: Color,
+    primaryText: Color,
+    dividerColor: Color,
+    onToggleAutoRecord: (Boolean) -> Unit,
+    onDeleteRecording: (CallRecordingFile) -> Unit,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    var playingId by remember { mutableStateOf<String?>(null) }
+    var activePlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    val fmt = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()) }
+
+    fun stopPlayback() {
+        try { activePlayer?.stop() } catch (_: Exception) {}
+        try { activePlayer?.release() } catch (_: Exception) {}
+        activePlayer = null
+        playingId = null
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { stopPlayback() }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.45f))
+            .clickable {
+                stopPlayback()
+                onClose()
+            },
+        contentAlignment = Alignment.BottomCenter
+    ) {
+        Surface(
+            color = sheetBg,
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 560.dp)
+                .clickable(enabled = false) {}
+        ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp)) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .width(40.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(IosSecondaryText.copy(alpha = 0.45f))
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Call Recording", color = primaryText, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    TextButton(onClick = {
+                        stopPlayback()
+                        onClose()
+                    }) {
+                        Text("Done", color = IosBlue, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(color = innerCardBg, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Auto Call Record", color = primaryText, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text("Optional \\u00B7 Off by default", color = IosSecondaryText, fontSize = 12.sp)
+                        }
+                        Switch(
+                            checked = autoCallRecordEnabled,
+                            onCheckedChange = onToggleAutoRecord,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = IosGreen
+                            )
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Saved as .m4a in folder: \${getCallRecordingsDisplayPath()}. Some Android versions restrict call audio to microphone only.",
+                    color = IosSecondaryText,
+                    fontSize = 11.sp
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                Text(
+                    text = "Saved Recordings (\${recordings.size})",
+                    color = IosSecondaryText,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(bottom = 6.dp)
+                )
+                if (recordings.isEmpty()) {
+                    Surface(color = innerCardBg, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "No call recordings yet",
+                            color = IosSecondaryText,
+                            fontSize = 14.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 20.dp)
+                        )
+                    }
+                } else {
+                    Surface(color = innerCardBg, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                        LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp)) {
+                            itemsIndexed(recordings, key = { _, rec -> rec.id }) { idx, rec ->
+                                val isPlaying = playingId == rec.id
+                                val sizeKb = (rec.sizeBytes / 1024L).coerceAtLeast(1L)
+                                val sizeLabel = if (sizeKb >= 1024L) {
+                                    String.format(Locale.US, "%.1f MB", sizeKb / 1024f)
+                                } else {
+                                    "\${sizeKb} KB"
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    IconButton(
+                                        onClick = {
+                                            if (isPlaying) {
+                                                stopPlayback()
+                                            } else {
+                                                stopPlayback()
+                                                try {
+                                                    val mp = MediaPlayer().apply {
+                                                        if (rec.uri != null) {
+                                                            setDataSource(context, rec.uri)
+                                                        } else if (rec.file != null) {
+                                                            setDataSource(rec.file.absolutePath)
+                                                        }
+                                                        prepare()
+                                                        setOnCompletionListener { stopPlayback() }
+                                                        start()
+                                                    }
+                                                    activePlayer = mp
+                                                    playingId = rec.id
+                                                } catch (_: Exception) {
+                                                    stopPlayback()
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .background(if (isPlaying) IosRed.copy(alpha = 0.16f) else IosBlue.copy(alpha = 0.14f))
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isPlaying) Icons.Filled.Clear else Icons.Filled.PlayArrow,
+                                            contentDescription = if (isPlaying) "Stop" else "Play",
+                                            tint = if (isPlaying) IosRed else IosBlue,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = rec.number,
+                                            color = primaryText,
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "\${fmt.format(Date(rec.dateMillis))} \\u00B7 \$sizeLabel",
+                                            color = IosSecondaryText,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            if (isPlaying) stopPlayback()
+                                            onDeleteRecording(rec)
+                                        },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Delete,
+                                            contentDescription = "Delete recording",
+                                            tint = IosRed,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                if (idx < recordings.lastIndex) {
+                                    HorizontalDivider(color = dividerColor, thickness = 0.5.dp, modifier = Modifier.padding(start = 60.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3391,7 +4089,7 @@ private fun ContactsScreen(contacts: List<Contact>, onCallClick: (String) -> Uni
         }
         Spacer(modifier = Modifier.height(14.dp))
         if (filtered.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Koi contact nahi mila", color = IosSecondaryText, fontSize = 16.sp) }
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("No contacts found", color = IosSecondaryText, fontSize = 16.sp) }
         } else {
             LazyColumn(contentPadding = PaddingValues(bottom = 96.dp)) {
                 itemsIndexed(filtered, key = { idx, item -> "\${item.id}_\${item.number}_\$idx" }) { index, contact ->
@@ -4070,6 +4768,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
 import androidx.core.content.ContextCompat
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlinx.coroutines.Dispatchers
@@ -4104,6 +4803,8 @@ class MainActivity : ComponentActivity() {
     private var contactsList by mutableStateOf<List<Contact>>(emptyList())
     private var voicePersona by mutableStateOf("Breeze")
     private var voiceState by mutableStateOf(VoiceUiState())
+    private var autoCallRecordEnabled by mutableStateOf(false)
+    private var savedRecordings by mutableStateOf<List<CallRecordingFile>>(emptyList())
     private var refreshTick by mutableIntStateOf(0)
     private var rolePromptShown = false
     private var optionalPermsPromptShown = false
@@ -4159,6 +4860,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val autoRecordMicLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            autoCallRecordEnabled = true
+            CallHolder.setAutoRecordEnabled(this, true)
+            Toast.makeText(this, "Auto call recording enabled", Toast.LENGTH_SHORT).show()
+        } else {
+            autoCallRecordEnabled = false
+            CallHolder.setAutoRecordEnabled(this, false)
+            Toast.makeText(this, "Microphone permission needed for call recording", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private val roleLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
@@ -4195,6 +4910,7 @@ class MainActivity : ComponentActivity() {
         handleDialIntent(intent)
         voicePersona = getSharedPreferences("idialer_prefs", MODE_PRIVATE)
             .getString("voice_persona", "Breeze") ?: "Breeze"
+        autoCallRecordEnabled = CallHolder.isAutoRecordEnabled(this)
         initTextToSpeech()
 
         isDefaultDialer = checkIsDefaultDialer()
@@ -4220,6 +4936,9 @@ class MainActivity : ComponentActivity() {
                         recentsList = withContext(Dispatchers.IO) { loadRecentCalls(this@MainActivity) }
                         contactsList = withContext(Dispatchers.IO) { loadContacts(this@MainActivity) }
                     }
+                }
+                LaunchedEffect(refreshTick, CallHolder.recordingsTick) {
+                    savedRecordings = withContext(Dispatchers.IO) { listSavedRecordings(this@MainActivity) }
                 }
 
                 IDialerApp(
@@ -4264,12 +4983,31 @@ class MainActivity : ComponentActivity() {
                     onDismissUpdate = {
                         val code = updateState.available?.versionCode
                         updateState = updateState.copy(dismissedVersionCode = code)
-                    }
+                    },
+                    autoCallRecordEnabled = autoCallRecordEnabled,
+                    savedRecordings = savedRecordings,
+                    onToggleAutoCallRecord = { enabled -> toggleAutoCallRecord(enabled) },
+                    onDeleteRecording = { rec -> deleteSavedRecording(rec) },
+                    onRefreshRecordings = { refreshTick++ }
                 )
             }
         }
 
         checkRemoteUpdateInBackground(force = true)
+    }
+
+    private fun toggleAutoCallRecord(enabled: Boolean) {
+        if (enabled && !hasRecordAudioPermission()) {
+            autoRecordMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        autoCallRecordEnabled = enabled
+        CallHolder.setAutoRecordEnabled(this, enabled)
+    }
+
+    private fun deleteSavedRecording(entry: CallRecordingFile) {
+        deleteCallRecordingEntry(this, entry)
+        refreshTick++
     }
 
     private fun navigateToTab(nextTab: Int) {
@@ -4334,7 +5072,7 @@ class MainActivity : ComponentActivity() {
             try {
                 startActivity(fallback)
             } catch (_: Exception) {
-                Toast.makeText(this, "Contacts app open nahi ho paaya", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Could not open Contacts app", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -4964,7 +5702,7 @@ class MainActivity : ComponentActivity() {
                 )
                 speakChunksWithBackgroundListening(
                     chunks,
-                    "\${parsed.number} — Kya is number par call karna hai?"
+                    "\${parsed.number} — Should I dial this number?"
                 )
             }
             is VoiceResult.Matches -> {
@@ -4976,7 +5714,7 @@ class MainActivity : ComponentActivity() {
                     )
                     speakChunksWithBackgroundListening(
                         chunks,
-                        "I found \$engName — Kya inhe call karoon?"
+                        "I found \$engName — Should I call them?"
                     )
                 } else {
                     val nameList = parsed.contacts.map { toEnglishScript(it.name) }
@@ -4993,7 +5731,7 @@ class MainActivity : ComponentActivity() {
                     }
                     speakChunksWithBackgroundListening(
                         chunks,
-                        "\${nameList.joinToString(", ")} — Aap kisko call karna chahte hain?"
+                        "\${nameList.joinToString(", ")} — Who would you like to call?"
                     )
                 }
             }
@@ -5059,7 +5797,7 @@ class MainActivity : ComponentActivity() {
                         confirmRetryCount++
                         voiceState = voiceState.copy(
                             replyEnglish = outcome.heardEnglish,
-                            statusNote = "Samajh nahi aaya — contact ka naam bolo\\u2026"
+                            statusNote = "Didn't catch that — say a contact name\\u2026"
                         )
                     }
                     return false
@@ -5068,18 +5806,18 @@ class MainActivity : ComponentActivity() {
                     confirmRetryCount++
                     voiceState = voiceState.copy(
                         replyEnglish = outcome.heardEnglish,
-                        statusNote = "Reply clear nahi tha, dobara sun raha hoon\\u2026"
+                        statusNote = "Reply wasn't clear, listening again\\u2026"
                     )
                     speakChunksWithBackgroundListening(
                         listOf(TtsSpeechChunk("Who would you like to call?", -1)),
-                        "Aap kisko call karna chahte hain?"
+                        "Who would you like to call?"
                     )
                 } else {
                     voiceState = voiceState.copy(
                         stage = "idle",
                         replyEnglish = outcome.heardEnglish,
                         bgListeningActive = false,
-                        statusNote = "Reply clear nahi tha. Mic tap karke naam bolo."
+                        statusNote = "Reply wasn't clear. Tap the mic and say a name."
                     )
                 }
                 return false
@@ -5205,7 +5943,7 @@ class MainActivity : ComponentActivity() {
                         voiceState = voiceState.copy(
                             stage = "idle",
                             bgListeningActive = false,
-                            statusNote = "Mic tap karke contact ka naam bolo."
+                            statusNote = "Tap the mic and say a contact name."
                         )
                         scheduleRestoreMutedStreamsIfIdle()
                     }
@@ -5213,7 +5951,7 @@ class MainActivity : ComponentActivity() {
                     voiceState = voiceState.copy(
                         stage = "idle",
                         bgListeningActive = false,
-                        statusNote = "Kuch sunai nahi diya — Mic tap karke dobara bolo."
+                        statusNote = "Didn't hear anything — tap the mic and try again."
                     )
                     scheduleRestoreMutedStreamsIfIdle()
                 }
@@ -5311,14 +6049,14 @@ class MainActivity : ComponentActivity() {
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             putExtra(
                 RecognizerIntent.EXTRA_PROMPT,
-                if (forConfirmation) "Kisko call karna hai? Naam bolo" else "Naam ya number bolo"
+                if (forConfirmation) "Who would you like to call?" else "Say a name or number"
             )
         }
         try {
             speechLauncher.launch(intent)
         } catch (_: ActivityNotFoundException) {
             voiceState = voiceState.copy(stage = "idle")
-            Toast.makeText(this, "Voice recognition is phone me available nahi hai", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Voice recognition is unavailable on this phone", Toast.LENGTH_SHORT).show()
         }
     }
 }
@@ -5455,24 +6193,24 @@ jobs:
     path: 'README.md',
     content: `# iDialer (Native Android Phone Dialer)
 
-## Option 1: Bina PC ke APK banao (GitHub Actions - Free)
-1. GitHub.com par naya repository banao (naam: iDialer) aur is ZIP ke andar ki sabhi files upload kar do.
-2. Repository me **Actions** tab kholo -> **Build iDialer Android APK** run hoga (ya Run workflow dabao).
-3. 2 minute me **Artifacts** me \`iDialer-APK\` milega -> download karke apne Android phone me install kar lo!
+## Option 1: Build APK without a PC (GitHub Actions - Free)
+1. Create a new repository on GitHub.com (name: iDialer) and upload all files from this ZIP.
+2. Open the **Actions** tab in your repository -> **Build iDialer Android APK** runs automatically (or click Run workflow).
+3. After about 2 minutes, download \`iDialer-APK\` from **Artifacts** or **Releases** and install it on your Android phone.
 
-## Direct Update (Bina Uninstall Kiye)
-- Har build me fixed signing certificate (\`idialer-debug.p12\`) aur auto-incrementing \`versionCode\` use hota hai.
-- Ek baar ye signed APK install karne ke baad, har aane wala naya APK seedha **Update** ho jayega (uninstall karne ki zaroorat nahi).
+## Direct In-Place Updates (No Uninstall Needed)
+- Every build uses the fixed signing certificate (\`idialer-debug.p12\`) and auto-incrementing \`versionCode\`.
+- Once installed, every future APK updates smoothly right over the existing app.
 
-## Option 2: Android Studio se Run karo
-1. Is folder ko Android Studio me **Open** karo.
-2. Gradle sync hone do (JDK 17).
-3. Phone USB debugging on karke connect karo aur **Run** dabao.
+## Option 2: Run in Android Studio
+1. Open this folder in Android Studio.
+2. Wait for Gradle sync (JDK 17).
+3. Connect your Android phone with USB debugging enabled and click **Run**.
 
-## Phone par Default Dialer kaise set karein
-1. App open karo -> Contacts, Phone aur Call Log permission **Allow** karo.
-2. "Set iDialer as default phone app?" popup par **iDialer** select karke **Set as default** tap karo.
-3. Ab saare contacts, recent calls, voice call aur iPhone-style call screen seedha iDialer me chalegi!
+## Set as Default Dialer
+1. Open the app and allow Contacts, Phone, and Call Log permissions.
+2. When prompted with "Set iDialer as default phone app?", select **iDialer** and tap **Set as default**.
+3. Call recordings are stored as .m4a files inside the **i-dialer record** folder (under Recordings on Android 12+ or Music on Android 10–11).
 `,
   },
 ];
