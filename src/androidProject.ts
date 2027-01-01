@@ -1219,6 +1219,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
+import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
@@ -1236,12 +1238,16 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.random.Random
 
 const val CALL_RECORD_FOLDER_NAME = "i-dialer record"
@@ -1305,9 +1311,10 @@ private fun publishRecordingToPublicFolder(context: Context, tempFile: File, dis
     var insertedUri: Uri? = null
     try {
         val resolver = context.contentResolver
+        val mimeType = if (displayName.endsWith(".wav", ignoreCase = true)) "audio/wav" else "audio/mp4"
         val values = ContentValues().apply {
             put(MediaStore.Audio.Media.DISPLAY_NAME, displayName)
-            put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4")
+            put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
             put(MediaStore.Audio.Media.RELATIVE_PATH, relativePath)
             put(MediaStore.Audio.Media.IS_PENDING, 1)
         }
@@ -1371,7 +1378,7 @@ fun listSavedRecordings(context: Context): List<CallRecordingFile> {
                 val id = cursor.getLong(idIdx)
                 val name = cursor.getString(nameIdx).orEmpty()
                 val size = cursor.getLong(sizeIdx)
-                if (name.isBlank() || !name.endsWith(".m4a", ignoreCase = true) || size <= 0L) continue
+                if (name.isBlank() || (!name.endsWith(".wav", ignoreCase = true) && !name.endsWith(".m4a", ignoreCase = true)) || size <= 0L) continue
                 val dateMillis = cursor.getLong(modIdx) * 1000L
                 val uri = ContentUris.withAppendedId(collection, id)
                 seenNames.add(name)
@@ -1398,7 +1405,7 @@ fun listSavedRecordings(context: Context): List<CallRecordingFile> {
     for (dir in dirsToScan) {
         val files = try { dir.listFiles() } catch (_: Exception) { null } ?: continue
         for (f in files) {
-            if (!f.isFile || !f.name.endsWith(".m4a", ignoreCase = true) || f.length() <= 0L) continue
+            if (!f.isFile || (!f.name.endsWith(".wav", ignoreCase = true) && !f.name.endsWith(".m4a", ignoreCase = true)) || f.length() <= 0L) continue
             if (!seenNames.add(f.name)) continue
             result.add(
                 CallRecordingFile(
@@ -1474,19 +1481,25 @@ object CallHolder {
     var recordingsTick by mutableIntStateOf(0)
         private set
 
+    private class RecordingJob(
+        val sessionId: Int,
+        val call: Call,
+        val context: Context,
+        val outFile: File,
+        val displayName: String
+    ) {
+        @Volatile var stopRequested = false
+        @Volatile var publishOnStop = true
+        @Volatile var speakerRestartRequested = false
+    }
+
     private var serviceRef: CallService? = null
     private val connectTimes = mutableMapOf<Call, Long>()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var mediaRecorder: MediaRecorder? = null
-    private var currentRecordingFile: File? = null
-    private var currentRecordingDisplayName: String? = null
-    private var currentRecordingContext: Context? = null
+    private var activeRecordingJob: RecordingJob? = null
     private var activeRecordingCall: Call? = null
     private var manualStopForCall: Call? = null
     private var recordingSessionId = 0
-    private var recordingSourceIndex = 0
-    private var recordingHasSignal = false
-    private var amplitudeCheckRunnable: Runnable? = null
 
     private val callCallback = object : Call.Callback() {
         override fun onStateChanged(call: Call, state: Int) {
@@ -1649,72 +1662,292 @@ object CallHolder {
     @Suppress("DEPRECATION")
     private fun recordingSources(): IntArray = intArrayOf(
         MediaRecorder.AudioSource.VOICE_CALL,
-        MediaRecorder.AudioSource.VOICE_RECOGNITION,
         MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+        MediaRecorder.AudioSource.VOICE_RECOGNITION,
+        MediaRecorder.AudioSource.CAMCORDER,
         MediaRecorder.AudioSource.MIC
     )
 
     private fun labelForSourceIndex(index: Int): String =
         if (index == 0) "REC" else "REC (Mic)"
 
-    private fun cancelAmplitudeMonitor() {
-        amplitudeCheckRunnable?.let { mainHandler.removeCallbacks(it) }
-        amplitudeCheckRunnable = null
+    private fun writeIntLE(buf: ByteArray, offset: Int, value: Int) {
+        buf[offset] = (value and 0xFF).toByte()
+        buf[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+        buf[offset + 2] = ((value ushr 16) and 0xFF).toByte()
+        buf[offset + 3] = ((value ushr 24) and 0xFF).toByte()
     }
 
-    private fun startAmplitudeMonitor(sessionId: Int, call: Call, sourceIndex: Int, context: Context) {
-        cancelAmplitudeMonitor()
-        var checks = 0
-        var peakAmp = 0
-        val maxChecksBeforeSwitch = 8 // ~2.0 seconds at 250ms interval
-        val checker = object : Runnable {
-            override fun run() {
-                if (!isRecording || recordingSessionId != sessionId || activeRecordingCall != call) {
-                    return
-                }
-                val rec = mediaRecorder ?: return
-                val amp = try { rec.maxAmplitude } catch (_: Throwable) { 0 }
-                if (amp > peakAmp) peakAmp = amp
-                checks++
+    private fun writeShortLE(buf: ByteArray, offset: Int, value: Int) {
+        buf[offset] = (value and 0xFF).toByte()
+        buf[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+    }
 
-                if (peakAmp > 25) {
-                    recordingHasSignal = true
-                    if (recordingError?.startsWith("No audio") == true || recordingError?.startsWith("OS muted") == true) {
-                        recordingError = null
-                    }
-                    // Signal confirmed — no need to keep polling
-                    cancelAmplitudeMonitor()
-                    return
-                }
+    private fun buildWavHeader(sampleRate: Int, dataSize: Int): ByteArray {
+        val header = ByteArray(44)
+        header[0] = 'R'.code.toByte()
+        header[1] = 'I'.code.toByte()
+        header[2] = 'F'.code.toByte()
+        header[3] = 'F'.code.toByte()
+        writeIntLE(header, 4, dataSize + 36)
+        header[8] = 'W'.code.toByte()
+        header[9] = 'A'.code.toByte()
+        header[10] = 'V'.code.toByte()
+        header[11] = 'E'.code.toByte()
+        header[12] = 'f'.code.toByte()
+        header[13] = 'm'.code.toByte()
+        header[14] = 't'.code.toByte()
+        header[15] = ' '.code.toByte()
+        writeIntLE(header, 16, 16)
+        writeShortLE(header, 20, 1) // PCM
+        writeShortLE(header, 22, 1) // Mono
+        writeIntLE(header, 24, sampleRate)
+        writeIntLE(header, 28, sampleRate * 2) // Byte rate
+        writeShortLE(header, 32, 2) // Block align
+        writeShortLE(header, 34, 16) // Bits per sample
+        header[36] = 'd'.code.toByte()
+        header[37] = 'a'.code.toByte()
+        header[38] = 't'.code.toByte()
+        header[39] = 'a'.code.toByte()
+        writeIntLE(header, 40, dataSize)
+        return header
+    }
 
-                if (checks >= maxChecksBeforeSwitch) {
-                    val sources = recordingSources()
-                    if (sourceIndex + 1 < sources.size && readCallState(call) == Call.STATE_ACTIVE) {
-                        // This audio source returned pure digital silence — silently discard & try the next source
-                        stopRecording(publish = false)
-                        startRecording(context, call, startIndex = sourceIndex + 1)
-                        return
-                    }
-                    // Even the last source (MIC) is reading 0 amplitude right now
-                    recordingError = "No audio yet — try Speaker"
-                    if (checks < 24) {
-                        mainHandler.postDelayed(this, 500L)
-                    }
-                    return
+    private fun openAudioRecord(source: Int): Pair<AudioRecord, Int>? {
+        val rates = intArrayOf(16000, 44100, 8000)
+        for (rate in rates) {
+            var recorder: AudioRecord? = null
+            try {
+                val minBuf = AudioRecord.getMinBufferSize(
+                    rate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                if (minBuf <= 0) continue
+                val bufSize = maxOf(minBuf * 2, rate / 2)
+                recorder = AudioRecord(
+                    source,
+                    rate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufSize
+                )
+                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    try { recorder.release() } catch (_: Exception) {}
+                    continue
                 }
-
-                mainHandler.postDelayed(this, 250L)
+                recorder.startRecording()
+                if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    try { recorder.stop() } catch (_: Exception) {}
+                    try { recorder.release() } catch (_: Exception) {}
+                    continue
+                }
+                return Pair(recorder, rate)
+            } catch (_: Throwable) {
+                try { recorder?.stop() } catch (_: Exception) {}
+                try { recorder?.release() } catch (_: Exception) {}
             }
         }
-        amplitudeCheckRunnable = checker
-        mainHandler.postDelayed(checker, 350L)
+        return null
     }
 
-    @Suppress("DEPRECATION")
-    private fun startRecording(context: Context, call: Call, startIndex: Int = 0) {
+    private fun runRecordingLoop(job: RecordingJob) {
+        // Give Android 11-14 AudioFlinger a moment to register foregroundServiceType=microphone
+        try { Thread.sleep(140L) } catch (_: InterruptedException) {}
+
+        val sources = recordingSources()
+        var sourceIdx = 0
+        var openedAny = false
+        var finalSampleRate = 16000
+        var finalDataBytes = 0L
+        var hasSignal = false
+        var triedAllSources = false
+
+        try {
+            while (!job.stopRequested) {
+                if (sourceIdx >= sources.size) {
+                    triedAllSources = true
+                    sourceIdx = sources.lastIndex
+                }
+                val pair = openAudioRecord(sources[sourceIdx])
+                if (pair == null) {
+                    if (sourceIdx + 1 < sources.size) {
+                        sourceIdx++
+                        continue
+                    }
+                    break
+                }
+                openedAny = true
+                val (recorder, sampleRate) = pair
+                finalSampleRate = sampleRate
+                val lbl = labelForSourceIndex(sourceIdx)
+                mainHandler.post {
+                    if (activeRecordingJob === job) {
+                        recordingLabel = lbl
+                    }
+                }
+
+                var out: BufferedOutputStream? = null
+                var dataBytes = 0L
+                var localHasSignal = false
+                var switchNextSource = false
+                var reopenForSpeaker = false
+                val startMs = System.currentTimeMillis()
+                val shortBuf = ShortArray(1024)
+                val byteBuf = ByteArray(shortBuf.size * 2)
+
+                try {
+                    if (job.outFile.exists()) {
+                        try { job.outFile.delete() } catch (_: Exception) {}
+                    }
+                    out = BufferedOutputStream(FileOutputStream(job.outFile))
+                    out.write(buildWavHeader(sampleRate, 0))
+
+                    while (!job.stopRequested) {
+                        if (job.speakerRestartRequested && !localHasSignal) {
+                            job.speakerRestartRequested = false
+                            reopenForSpeaker = true
+                            break
+                        }
+
+                        val readCount = recorder.read(shortBuf, 0, shortBuf.size)
+                        if (readCount > 0) {
+                            var framePeak = 0
+                            for (i in 0 until readCount) {
+                                val s = shortBuf[i].toInt()
+                                val a = abs(s)
+                                if (a > framePeak) framePeak = a
+                                byteBuf[i * 2] = (s and 0xFF).toByte()
+                                byteBuf[i * 2 + 1] = ((s ushr 8) and 0xFF).toByte()
+                            }
+                            out.write(byteBuf, 0, readCount * 2)
+                            dataBytes += (readCount * 2).toLong()
+
+                            if (framePeak >= 12) {
+                                if (!localHasSignal) {
+                                    localHasSignal = true
+                                    hasSignal = true
+                                    mainHandler.post {
+                                        if (activeRecordingJob === job) {
+                                            recordingError = null
+                                        }
+                                    }
+                                }
+                            } else if (!localHasSignal) {
+                                val elapsed = System.currentTimeMillis() - startMs
+                                if (!triedAllSources && elapsed >= 1600L) {
+                                    if (sourceIdx + 1 < sources.size) {
+                                        switchNextSource = true
+                                        break
+                                    } else {
+                                        triedAllSources = true
+                                        mainHandler.post {
+                                            if (activeRecordingJob === job && !job.stopRequested) {
+                                                recordingError = "No audio — try Speaker"
+                                            }
+                                        }
+                                    }
+                                } else if (triedAllSources && elapsed >= 1600L) {
+                                    mainHandler.post {
+                                        if (activeRecordingJob === job && !job.stopRequested) {
+                                            recordingError = "No audio — try Speaker"
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (readCount < 0) {
+                            if (sourceIdx + 1 < sources.size && !localHasSignal) {
+                                switchNextSource = true
+                            }
+                            break
+                        }
+                    }
+                } catch (_: Throwable) {
+                    if (sourceIdx + 1 < sources.size && !localHasSignal && !job.stopRequested) {
+                        switchNextSource = true
+                    }
+                } finally {
+                    try { out?.flush() } catch (_: Exception) {}
+                    try { out?.close() } catch (_: Exception) {}
+                    try { recorder.stop() } catch (_: Throwable) {}
+                    try { recorder.release() } catch (_: Throwable) {}
+                }
+
+                finalDataBytes = dataBytes
+                if (localHasSignal || job.stopRequested) {
+                    break
+                }
+                if (reopenForSpeaker) {
+                    try { if (job.outFile.exists()) job.outFile.delete() } catch (_: Exception) {}
+                    try { Thread.sleep(220L) } catch (_: InterruptedException) {}
+                    // Re-probe VOICE_RECOGNITION / CAMCORDER / MIC cleanly on the new Speaker route
+                    sourceIdx = minOf(2, sources.lastIndex)
+                    triedAllSources = false
+                    continue
+                }
+                if (switchNextSource) {
+                    try { if (job.outFile.exists()) job.outFile.delete() } catch (_: Exception) {}
+                    sourceIdx++
+                    try { Thread.sleep(180L) } catch (_: InterruptedException) {}
+                    continue
+                }
+                break
+            }
+
+            if (!openedAny) {
+                try { if (job.outFile.exists()) job.outFile.delete() } catch (_: Exception) {}
+                mainHandler.post {
+                    if (activeRecordingJob === job) {
+                        activeRecordingJob = null
+                        activeRecordingCall = null
+                        isRecording = false
+                        recordingLabel = "REC"
+                        recordingError = "Recorder blocked on device"
+                        serviceRef?.syncProximityAndNotification()
+                    }
+                }
+                return
+            }
+
+            if (job.publishOnStop && finalDataBytes >= 1600L && hasSignal && job.outFile.exists()) {
+                // Patch final RIFF/WAVE chunk sizes before publishing to "i-dialer record"
+                try {
+                    RandomAccessFile(job.outFile, "rw").use { raf ->
+                        raf.seek(0)
+                        raf.write(buildWavHeader(finalSampleRate, finalDataBytes.toInt()))
+                    }
+                } catch (_: Throwable) {}
+                publishRecordingToPublicFolder(job.context, job.outFile, job.displayName)
+                mainHandler.post {
+                    recordingsTick++
+                }
+            } else {
+                try { if (job.outFile.exists()) job.outFile.delete() } catch (_: Exception) {}
+                if (job.publishOnStop && !hasSignal) {
+                    mainHandler.post {
+                        if (calls.isNotEmpty()) {
+                            recordingError = "OS blocked call audio"
+                        }
+                    }
+                }
+            }
+        } finally {
+            mainHandler.post {
+                if (activeRecordingJob === job) {
+                    activeRecordingJob = null
+                    activeRecordingCall = null
+                    isRecording = false
+                    recordingLabel = "REC"
+                    serviceRef?.syncProximityAndNotification()
+                }
+            }
+        }
+    }
+
+    private fun startRecording(context: Context, call: Call) {
         stopRecording(publish = false)
         val appCtx = context.applicationContext
-        // Android 11-14 requires foregroundServiceType="microphone" BEFORE starting audio capture
+        // Upgrade CallService foreground type to include microphone BEFORE starting AudioRecord
         serviceRef?.promoteForegroundForRecording(enableMicType = true)
 
         val tmpDir = getTempRecordingsDir(appCtx)
@@ -1725,99 +1958,37 @@ object CallHolder {
             .take(18)
             .ifBlank { "unknown" }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val displayName = "call_\${safeNumber}_\${stamp}.m4a"
+        val displayName = "call_\${safeNumber}_\${stamp}.wav"
         val outFile = File(tmpDir, displayName)
 
-        val sources = recordingSources()
-        var started = false
-        for (idx in startIndex until sources.size) {
-            val source = sources[idx]
-            var rec: MediaRecorder? = null
-            try {
-                rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    MediaRecorder(appCtx)
-                } else {
-                    MediaRecorder()
-                }
-                rec.setAudioSource(source)
-                rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                rec.setAudioSamplingRate(44100)
-                rec.setAudioEncodingBitRate(96000)
-                rec.setAudioChannels(1)
-                rec.setOutputFile(outFile.absolutePath)
-                rec.prepare()
-                rec.start()
+        val job = RecordingJob(
+            sessionId = ++recordingSessionId,
+            call = call,
+            context = appCtx,
+            outFile = outFile,
+            displayName = displayName
+        )
+        activeRecordingJob = job
+        activeRecordingCall = call
+        recordingLabel = "REC"
+        recordingError = null
+        isRecording = true
 
-                val mySession = ++recordingSessionId
-                mediaRecorder = rec
-                currentRecordingFile = outFile
-                currentRecordingDisplayName = displayName
-                currentRecordingContext = appCtx
-                activeRecordingCall = call
-                recordingSourceIndex = idx
-                recordingHasSignal = false
-                recordingLabel = labelForSourceIndex(idx)
-                isRecording = true
-                recordingError = null
-                started = true
-                startAmplitudeMonitor(mySession, call, idx, appCtx)
-                break
-            } catch (_: Throwable) {
-                try { rec?.reset() } catch (_: Exception) {}
-                try { rec?.release() } catch (_: Exception) {}
-                try { if (outFile.exists()) outFile.delete() } catch (_: Exception) {}
-            }
-        }
-        if (!started) {
-            isRecording = false
-            activeRecordingCall = null
-            currentRecordingFile = null
-            currentRecordingDisplayName = null
-            currentRecordingContext = null
-            recordingLabel = "REC"
-            recordingError = "Recorder blocked on device"
-            serviceRef?.syncProximityAndNotification()
-        }
+        Thread({ runRecordingLoop(job) }, "iDialer-AudioRecord-\${job.sessionId}").start()
     }
 
     fun stopRecording(publish: Boolean = true) {
-        cancelAmplitudeMonitor()
-        recordingSessionId++
-        val rec = mediaRecorder
-        val file = currentRecordingFile
-        val displayName = currentRecordingDisplayName
-        val appCtx = currentRecordingContext ?: serviceRef?.applicationContext
-        mediaRecorder = null
-        currentRecordingFile = null
-        currentRecordingDisplayName = null
-        currentRecordingContext = null
+        val job = activeRecordingJob
+        activeRecordingJob = null
         activeRecordingCall = null
-        recordingHasSignal = false
         recordingLabel = "REC"
         val wasRecording = isRecording
         isRecording = false
-        if (rec != null) {
-            try { rec.stop() } catch (_: Throwable) {
-                try { if (file != null && file.exists() && file.length() == 0L) file.delete() } catch (_: Exception) {}
-            }
-            try { rec.reset() } catch (_: Throwable) {}
-            try { rec.release() } catch (_: Throwable) {}
+        if (job != null) {
+            job.publishOnStop = publish
+            job.stopRequested = true
         }
-        if (file != null) {
-            if (publish && displayName != null && appCtx != null && file.exists() && file.length() >= 128L) {
-                val fileToPublish = file
-                val nameToPublish = displayName
-                val ctxToPublish = appCtx
-                Thread {
-                    publishRecordingToPublicFolder(ctxToPublish, fileToPublish, nameToPublish)
-                    mainHandler.post { recordingsTick++ }
-                }.start()
-            } else {
-                try { if (file.exists()) file.delete() } catch (_: Exception) {}
-            }
-        }
-        if (publish && (wasRecording || rec != null)) {
+        if (publish && (wasRecording || job != null)) {
             recordingsTick++
             serviceRef?.syncProximityAndNotification()
         }
@@ -1866,6 +2037,7 @@ object CallHolder {
             serviceRef?.setAudioRoute(route)
             audioRoute = route
             isSpeakerOn = next
+            activeRecordingJob?.speakerRestartRequested = true
             serviceRef?.syncProximityAndNotification()
         } catch (_: Exception) {}
     }
@@ -2079,11 +2251,10 @@ class CallService : InCallService() {
             cancelCallNotification()
             return
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
+        // Always run startForeground even if POST_NOTIFICATIONS is denied on Android 13+,
+        // so foregroundServiceType="microphone" stays active for call recording.
+        val hasNotifPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
         val state = CallHolder.readCallState(primary)
         if (state == Call.STATE_DISCONNECTED) {
@@ -2207,12 +2378,22 @@ class CallService : InCallService() {
             startForeground(CALL_NOTIFICATION_ID, notification, serviceType)
         } catch (_: Exception) {
             try {
-                startForeground(CALL_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && includeMicrophoneType && hasMicPerm) {
+                    startForeground(CALL_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                } else {
+                    startForeground(CALL_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+                }
             } catch (_: Exception) {
                 try {
-                    nm.notify(CALL_NOTIFICATION_ID, notification)
-                } catch (_: SecurityException) {
+                    startForeground(CALL_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
                 } catch (_: Exception) {
+                    if (hasNotifPerm) {
+                        try {
+                            nm.notify(CALL_NOTIFICATION_ID, notification)
+                        } catch (_: SecurityException) {
+                        } catch (_: Exception) {
+                        }
+                    }
                 }
             }
         }
@@ -4138,7 +4319,7 @@ private fun AppSettingsSheet(
                             }
                         }
                         Text(
-                            text = "Saved as .m4a in folder: \${getCallRecordingsDisplayPath()}. Some Android versions mute earpiece call audio unless Speaker is ON.",
+                            text = "Saved as .wav in folder: \${getCallRecordingsDisplayPath()}. Note: stock Android 10–14 blocks non-system call audio on some phones (Speaker mode may help).",
                             color = IosSecondaryText,
                             fontSize = 11.sp,
                             modifier = Modifier.padding(start = 4.dp, top = 5.dp)
@@ -6494,7 +6675,7 @@ jobs:
 ## Set as Default Dialer
 1. Open the app and allow Contacts, Phone, and Call Log permissions.
 2. When prompted with "Set iDialer as default phone app?", select **iDialer** and tap **Set as default**.
-3. Call recordings are stored as .m4a files inside the **i-dialer record** folder (under Recordings on Android 12+ or Music on Android 10–11).
+3. Call recordings are stored as .wav files inside the **i-dialer record** folder (under Recordings on Android 12+ or Music on Android 10–11). Note: stock Android 10–14 blocks third-party call audio capture on some OEM ROMs unless Speaker is ON or the ROM allows mic capture during calls.
 `,
   },
 ];
